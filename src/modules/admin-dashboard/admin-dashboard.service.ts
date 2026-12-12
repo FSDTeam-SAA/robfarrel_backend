@@ -1,6 +1,6 @@
-import { Injectable } from '@nestjs/common';
+import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import { User, UserDocument } from '../auth/schemas/user.schema';
 import {
   CreditTransaction,
@@ -8,6 +8,36 @@ import {
 } from '../credit-purchase/schemas/credit-transaction.schema';
 import { RoleType } from '../../common/enums/role.enum';
 import { CreditBurnService } from '../ai/credit-burn.service';
+import {
+  PropertyAnalysis,
+  PropertyAnalysisDocument,
+} from '../property-analysis/schemas/property-analysis.schema';
+import { AiRun, AiRunDocument } from '../ai/schemas/ai-run.schema';
+
+const toScore = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : null;
+const toNumber = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? value : null;
+const FINISHED_RUN = { $in: ['completed', 'partial'] };
+
+type RunDoc = {
+  _id: Types.ObjectId;
+  module: string;
+  status: string;
+  request?: any;
+  results?: any;
+  promptVersion?: string | null;
+  configVersion?: string | null;
+  completedAt?: Date | null;
+  createdAt?: Date;
+};
+
+/** `concepts` results come as an array, or nested in an analysis_run */
+const conceptsOf = (run: RunDoc): any[] => {
+  const raw = run.module === 'analysis_run' ? run.results?.concepts : run.results;
+  if (Array.isArray(raw)) return raw;
+  return Array.isArray(raw?.concepts) ? raw.concepts : [];
+};
 
 const MEMBER_ROLES = { $in: [RoleType.LANDLORD, RoleType.TENANT] };
 const pct = (current: number, previous: number) =>
@@ -20,6 +50,9 @@ export class AdminDashboardService {
     @InjectModel(CreditTransaction.name)
     private readonly txModel: Model<CreditTransactionDocument>,
     private readonly creditBurn: CreditBurnService,
+    @InjectModel(PropertyAnalysis.name)
+    private readonly analysisModel: Model<PropertyAnalysisDocument>,
+    @InjectModel(AiRun.name) private readonly aiRunModel: Model<AiRunDocument>,
   ) {}
 
   // ─── API 1: cards ───────────────────────────────────────
@@ -147,6 +180,233 @@ export class AdminDashboardService {
           credits: u.creditBalance,
           status: u.isSuspended ? 'SUSPENDED' : 'ACTIVE',
         })),
+      },
+    };
+  }
+
+  // ─── API 3: recent analyses ─────────────────────────────
+  async getRecentAnalyses(limit = 4) {
+    const analyses = await this.analysisModel
+      .find()
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .select('user status property.address property.property_type createdAt')
+      .populate<{ user: (UserDocument & { _id: unknown }) | null }>('user', 'name email role')
+      .lean();
+
+    // Fit score = latest completed fit_score run, or the fit_score part of a full analysis run
+    const runs = await this.aiRunModel
+      .find({
+        propertyAnalysis: { $in: analyses.map((a) => a._id) },
+        module: { $in: ['fit_score', 'analysis_run'] },
+        status: { $in: ['completed', 'partial'] },
+      })
+      .sort({ createdAt: -1 })
+      .select('propertyAnalysis module results')
+      .lean();
+
+    const scoreByAnalysis = new Map<string, number>();
+    for (const run of runs) {
+      const key = String(run.propertyAnalysis);
+      if (scoreByAnalysis.has(key)) continue;
+      const score = toScore(
+        run.module === 'fit_score'
+          ? run.results?.overall_score
+          : run.results?.fit_score?.overall_score,
+      );
+      if (score !== null) scoreByAnalysis.set(key, score);
+    }
+
+    return {
+      message: 'Recent analyses fetched successfully',
+      data: analyses.map((a) => {
+        const user = a.user;
+        return {
+          _id: a._id,
+          user: user ? { _id: user._id, name: user.name, email: user.email } : null,
+          type: user?.role === RoleType.TENANT ? 'Business' : 'Property',
+          address: a.property?.address ?? null,
+          fitScore: scoreByAnalysis.get(String(a._id)) ?? null,
+          status: a.status,
+          createdAt: (a as { createdAt?: Date }).createdAt,
+        };
+      }),
+    };
+  }
+
+  // ─── API 4: AI renderings of one property analysis ──────
+  async getAnalysisRenderings(id: string) {
+    if (!Types.ObjectId.isValid(id)) {
+      throw new HttpException('Invalid property analysis id', HttpStatus.BAD_REQUEST);
+    }
+    const analysisId = new Types.ObjectId(id);
+    const exists = await this.analysisModel.exists({ _id: analysisId });
+    if (!exists) throw new HttpException('Property analysis not found', HttpStatus.NOT_FOUND);
+
+    const runs = (await this.aiRunModel
+      .find({
+        propertyAnalysis: analysisId,
+        module: { $in: ['concepts', 'analysis_run', 'fit_score', 'cost', 'space_plan', 'visualize'] },
+        status: FINISHED_RUN,
+      })
+      .sort({ createdAt: -1 })
+      .select('module status request results promptVersion configVersion completedAt createdAt')
+      .lean()) as unknown as RunDoc[];
+
+    // Concepts: newest run that produced a ranked list
+    const conceptRun = runs.find(
+      (r) => (r.module === 'concepts' || r.module === 'analysis_run') && conceptsOf(r).length,
+    );
+
+    // Newest fit score / cost / space plan per concept (runs are newest first)
+    const fitByConcept = new Map<string, any>();
+    const costByConcept = new Map<string, any>();
+    const planByConcept = new Map<string, any>();
+    const remember = (map: Map<string, any>, value: any, fallbackConcept?: string) => {
+      const key = value?.concept_id ?? fallbackConcept;
+      if (key && !map.has(key)) map.set(key, value);
+    };
+    for (const run of runs) {
+      const concept = run.request?.concept_id;
+      if (run.module === 'fit_score') remember(fitByConcept, run.results, concept);
+      if (run.module === 'cost') remember(costByConcept, run.results, concept);
+      if (run.module === 'space_plan') remember(planByConcept, run.results, concept);
+      if (run.module === 'analysis_run') {
+        if (run.results?.fit_score) remember(fitByConcept, run.results.fit_score, concept);
+        if (run.results?.cost) remember(costByConcept, run.results.cost, concept);
+        if (run.results?.space_plan) remember(planByConcept, run.results.space_plan, concept);
+      }
+    }
+
+    const visualizations = runs
+      .filter((r) => r.module === 'visualize')
+      .map((r) => {
+        const urls: string[] = r.results?.image_urls?.length
+          ? r.results.image_urls
+          : (r.results?.images_base64 ?? []).map((b64: string) => `data:image/png;base64,${b64}`);
+        const sources: Array<{ url: string; kind?: string }> = Array.isArray(r.request?.images)
+          ? r.request.images
+          : [];
+        return {
+          runId: r._id,
+          conceptId: r.request?.concept_id ?? r.results?.concept_id ?? null,
+          label: r.results?.label ?? null,
+          description: r.results?.architecture_description ?? null,
+          images: urls.map((url, index) => ({
+            url,
+            sourceUrl: sources[index]?.url ?? sources[0]?.url ?? null,
+            sourceKind: sources[index]?.kind ?? sources[0]?.kind ?? null,
+          })),
+          promptVersion: r.promptVersion ?? null,
+          configVersion: r.configVersion ?? null,
+          completedAt: r.completedAt ?? r.createdAt ?? null,
+        };
+      })
+      .filter((v) => v.images.length);
+
+    const ranked = conceptRun ? conceptsOf(conceptRun) : [];
+    const conceptIds = new Set<string>(ranked.map((c) => c.concept_id).filter(Boolean));
+    // A rendered concept that is not in the ranked list still gets a card
+    for (const v of visualizations) {
+      if (v.conceptId && !conceptIds.has(v.conceptId)) {
+        conceptIds.add(v.conceptId);
+        ranked.push({ concept_id: v.conceptId, name: null });
+      }
+    }
+
+    const concepts = ranked.map((c, index) => {
+      const conceptId: string = c.concept_id;
+      const cost = costByConcept.get(conceptId);
+      const plan = planByConcept.get(conceptId);
+      return {
+        conceptId,
+        rank: index + 1,
+        name: c.name ?? null,
+        rationale: c.rationale ?? null,
+        fitScore: toScore(c.score ?? c.fit?.overall_score ?? fitByConcept.get(conceptId)?.overall_score),
+        cost: cost
+          ? {
+              lowUsd: toNumber(cost.low_usd),
+              highUsd: toNumber(cost.high_usd),
+              creditsUsd: toNumber(cost.credits_usd),
+              drivers: Array.isArray(cost.drivers) ? cost.drivers : [],
+            }
+          : null,
+        spacePlan: plan
+          ? {
+              totalSqft: toNumber(plan.total_sqft),
+              zones: Array.isArray(plan.zones) ? plan.zones : [],
+              workflowNotes: Array.isArray(plan.workflow_notes) ? plan.workflow_notes : [],
+            }
+          : null,
+        visualizations: visualizations.filter((v) => v.conceptId === conceptId),
+      };
+    });
+
+    return {
+      message: 'Analysis renderings fetched successfully',
+      data: {
+        concepts,
+        // Renders that were requested without a concept id
+        unassignedVisualizations: visualizations.filter((v) => !v.conceptId),
+      },
+    };
+  }
+
+  // ─── API 5: market & competition of one property analysis ─
+  async getAnalysisMarket(id: string) {
+    if (!Types.ObjectId.isValid(id)) {
+      throw new HttpException('Invalid property analysis id', HttpStatus.BAD_REQUEST);
+    }
+    const analysisId = new Types.ObjectId(id);
+    const exists = await this.analysisModel.exists({ _id: analysisId });
+    if (!exists) throw new HttpException('Property analysis not found', HttpStatus.NOT_FOUND);
+
+    const runs = (await this.aiRunModel
+      .find({ propertyAnalysis: analysisId, module: { $in: ['market', 'analysis_run'] }, status: FINISHED_RUN })
+      .sort({ createdAt: -1 })
+      .select('module results completedAt createdAt')
+      .lean()) as unknown as RunDoc[];
+    const run = runs.find((r) => (r.module === 'market' ? r.results : r.results?.market));
+    if (!run) return { message: 'No market analysis for this project yet', data: null };
+
+    const m = run.module === 'market' ? run.results : run.results.market;
+    const area = (raw: any) => ({
+      totalPopulation: toNumber(raw?.total_population),
+      medianHouseholdIncome: toNumber(raw?.median_household_income),
+      medianAge: toNumber(raw?.median_age),
+      households: toNumber(raw?.households),
+    });
+    const point = (raw: any) =>
+      toNumber(raw?.lat) !== null && toNumber(raw?.lng) !== null ? { lat: raw.lat as number, lng: raw.lng as number } : null;
+    const routes: any[] = Array.isArray(m.routes) ? m.routes : [];
+    const competitors: any[] = Array.isArray(m.competitors) ? m.competitors : [];
+
+    return {
+      message: 'Market analysis fetched successfully',
+      data: {
+        formattedAddress: m.formatted_address ?? null,
+        location: point(m.location),
+        acsYear: toNumber(m.demographics?.acs_year),
+        tract: area(m.demographics?.tract),
+        county: area(m.demographics?.county),
+        competitorCountsByRadius: Object.entries(m.competitor_counts_by_radius ?? {})
+          .map(([miles, count]) => ({ miles: Number(miles), count: toNumber(count) ?? 0 }))
+          .filter((row) => Number.isFinite(row.miles))
+          .sort((a, b) => a.miles - b.miles),
+        competitors: competitors.map((c, index) => {
+          const route = routes.find((r) => r?.destination_index === index);
+          return {
+            id: c.place_id ?? String(index),
+            name: c.name ?? 'Unnamed business',
+            type: c.primary_type ?? null,
+            location: point(c.location),
+            distanceMeters: toNumber(route?.distance_meters),
+            durationSeconds: toNumber(route?.duration_seconds),
+          };
+        }),
+        summary: m.summary ?? null,
+        completedAt: run.completedAt ?? run.createdAt ?? null,
       },
     };
   }
