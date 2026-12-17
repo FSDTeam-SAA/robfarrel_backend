@@ -48,7 +48,13 @@ export class AiService {
     private readonly notifications: NotificationService,
   ) {}
 
-  async run(user: UserDocument, key: AiModuleKey, dto: Record<string, any>) {
+  /** `startedByAdmin` marks a run an admin starts for `user`: no balance check and no charge. */
+  async run(
+    user: UserDocument,
+    key: AiModuleKey,
+    dto: Record<string, any>,
+    startedByAdmin: Types.ObjectId | null = null,
+  ) {
     const definition = AI_MODULES[key];
     const isAsync = definition.mode === 'async';
     if (!this.aiClient.isConfigured) {
@@ -63,7 +69,7 @@ export class AiService {
         HttpStatus.SERVICE_UNAVAILABLE,
       );
     }
-    await this.creditBurn.assertCanRun(user._id);
+    if (!startedByAdmin) await this.creditBurn.assertCanRun(user._id);
 
     const runId = new Types.ObjectId();
     const request: Record<string, any> = { request_id: runId.toString() };
@@ -90,6 +96,8 @@ export class AiService {
       status: 'pending',
       propertyAnalysis: propertyAnalysisId,
       request,
+      // A run that already has its charge set is skipped by the credit burn
+      ...(startedByAdmin && { startedByAdmin, creditsCharged: 0 }),
     });
 
     let envelope: AiEnvelope;
@@ -319,6 +327,8 @@ export class AiService {
       const ok = run.status === 'completed' || run.status === 'partial';
 
       if (!ok) {
+        // The user did not start this run, so a failure is not theirs to retry
+        if (run.startedByAdmin) return;
         await this.notifications.create({
           user: run.user,
           refId: run._id,

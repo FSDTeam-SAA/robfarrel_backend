@@ -340,6 +340,32 @@ describe('AiService async runs and callbacks', () => {
     expect(ctx.usage.rows).toHaveLength(1);
   });
 
+  it('never charges a run an admin started, even with an empty balance', async () => {
+    const ctx = setup(0);
+    ctx.aiClient.post.mockImplementation(async (_p: string, body: any) => ({
+      request_id: body.request_id,
+      job_id: 'job-2',
+      status: 'accepted',
+    }));
+    const adminId = new Types.ObjectId();
+    const { data } = await ctx.service.run(
+      user,
+      'analysis_run',
+      { project: { sqft: 2000 } },
+      adminId,
+    );
+    const { raw, ts, sig } = signed(envelope(String(data.runId)));
+    await ctx.service.handleCallback(raw, ts, sig);
+
+    const run = await ctx.runs.findById(data.runId);
+    expect(run).toMatchObject({
+      status: 'completed',
+      creditsCharged: 0,
+      startedByAdmin: adminId,
+    });
+    expect(ctx.usage.rows).toHaveLength(0);
+  });
+
   it('rejects an unsigned or tampered callback', async () => {
     const ctx = setup(10);
     const { requestId } = await startVisualization(ctx);

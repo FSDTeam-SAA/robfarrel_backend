@@ -19,6 +19,10 @@ export class AiRun {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
   user: Types.ObjectId;
 
+  /** Admin who started the run on the user's behalf; such runs are never charged */
+  @Prop({ type: Types.ObjectId, ref: 'User', default: null })
+  startedByAdmin?: Types.ObjectId | null;
+
   /** AI module key, e.g. market, fit_score, visualize, property_match */
   @Prop({ required: true, index: true }) module: string;
 

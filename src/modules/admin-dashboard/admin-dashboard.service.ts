@@ -7,6 +7,7 @@ import {
   CreditTransactionDocument,
 } from '../credit-purchase/schemas/credit-transaction.schema';
 import { RoleType } from '../../common/enums/role.enum';
+import { AiService } from '../ai/ai.service';
 import { CreditBurnService } from '../ai/credit-burn.service';
 import {
   PropertyAnalysis,
@@ -18,12 +19,35 @@ const toScore = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : null;
 const toNumber = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null;
+/** A run still unfinished after this long lost its callback and no longer blocks a re-run */
+const STALE_RUN_MS = 30 * 60 * 1000;
 const FINISHED_RUN = { $in: ['completed', 'partial'] };
+
+const toStrings = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+const REPORT_SECTIONS = ['executive_summary', 'market', 'fit', 'cost', 'space_plan', 'risks'] as const;
+
+/** Fit-score result of one concept, with its subscores as a list */
+const toFit = (fit: any) =>
+  fit
+    ? {
+        subscores: Object.entries(fit.subscores ?? {}).map(([key, score]) => ({
+          key,
+          score: toScore(score),
+          weight: toNumber(fit.normalized_weights?.[key]),
+        })),
+        strengths: toStrings(fit.strengths),
+        weaknesses: toStrings(fit.weaknesses),
+        risks: toStrings(fit.risks),
+        reasons: toStrings(fit.reasons),
+      }
+    : null;
 
 type RunDoc = {
   _id: Types.ObjectId;
   module: string;
   status: string;
+  creditsCharged?: number | null;
   request?: any;
   results?: any;
   promptVersion?: string | null;
@@ -53,6 +77,7 @@ export class AdminDashboardService {
     @InjectModel(PropertyAnalysis.name)
     private readonly analysisModel: Model<PropertyAnalysisDocument>,
     @InjectModel(AiRun.name) private readonly aiRunModel: Model<AiRunDocument>,
+    private readonly aiService: AiService,
   ) {}
 
   // ─── API 1: cards ───────────────────────────────────────
@@ -318,16 +343,20 @@ export class AdminDashboardService {
       const conceptId: string = c.concept_id;
       const cost = costByConcept.get(conceptId);
       const plan = planByConcept.get(conceptId);
+      const fit = fitByConcept.get(conceptId) ?? c.fit;
       return {
         conceptId,
         rank: index + 1,
         name: c.name ?? null,
         rationale: c.rationale ?? null,
         fitScore: toScore(c.score ?? c.fit?.overall_score ?? fitByConcept.get(conceptId)?.overall_score),
+        fit: toFit(fit),
         cost: cost
           ? {
               lowUsd: toNumber(cost.low_usd),
               highUsd: toNumber(cost.high_usd),
+              baseLowUsd: toNumber(cost.base_low_usd),
+              baseHighUsd: toNumber(cost.base_high_usd),
               creditsUsd: toNumber(cost.credits_usd),
               drivers: Array.isArray(cost.drivers) ? cost.drivers : [],
             }
@@ -391,7 +420,8 @@ export class AdminDashboardService {
         tract: area(m.demographics?.tract),
         county: area(m.demographics?.county),
         competitorCountsByRadius: Object.entries(m.competitor_counts_by_radius ?? {})
-          .map(([miles, count]) => ({ miles: Number(miles), count: toNumber(count) ?? 0 }))
+          // The AI keys rings as "0.5_miles", "1_miles"; parseFloat reads the leading number
+          .map(([miles, count]) => ({ miles: parseFloat(miles), count: toNumber(count) ?? 0 }))
           .filter((row) => Number.isFinite(row.miles))
           .sort((a, b) => a.miles - b.miles),
         competitors: competitors.map((c, index) => {
@@ -409,5 +439,130 @@ export class AdminDashboardService {
         completedAt: run.completedAt ?? run.createdAt ?? null,
       },
     };
+  }
+
+  // ─── API 6: latest AI report narrative of one property analysis ─
+  async getAnalysisReport(id: string) {
+    const analysisId = await this.requireAnalysis(id);
+    const runs = (await this.aiRunModel
+      .find({ propertyAnalysis: analysisId, module: { $in: ['report', 'analysis_run'] }, status: FINISHED_RUN })
+      .sort({ createdAt: -1 })
+      .select('module results.report results.executive_summary results.market results.fit results.cost results.space_plan results.risks completedAt createdAt')
+      .lean()) as unknown as RunDoc[];
+    const narrativeOf = (run: RunDoc) => (run.module === 'report' ? run.results : run.results?.report);
+    const run = runs.find((r) => narrativeOf(r));
+    if (!run) return { message: 'No report for this project yet', data: null };
+
+    const narrative = narrativeOf(run);
+    const text = (key: (typeof REPORT_SECTIONS)[number]): string | null =>
+      typeof narrative[key] === 'string' ? narrative[key] : null;
+    return {
+      message: 'Analysis report fetched successfully',
+      data: {
+        runId: run._id,
+        executiveSummary: text('executive_summary'),
+        market: text('market'),
+        fit: text('fit'),
+        cost: text('cost'),
+        spacePlan: text('space_plan'),
+        risks: text('risks'),
+        completedAt: run.completedAt ?? run.createdAt ?? null,
+      },
+    };
+  }
+
+  // ─── API 7: version history; every run that ranks concepts is a version ─
+  async getAnalysisVersions(id: string) {
+    const analysisId = await this.requireAnalysis(id);
+    await this.expireStaleRuns(analysisId);
+    const runs = (await this.aiRunModel
+      .find({ propertyAnalysis: analysisId, module: { $in: ['concepts', 'analysis_run'] } })
+      .sort({ createdAt: 1 })
+      .select('module status results creditsCharged promptVersion configVersion completedAt createdAt')
+      .lean()) as unknown as RunDoc[];
+
+    const versions = runs.map((run, index) => {
+      const full = run.module === 'analysis_run' ? run.results : null;
+      return {
+        runId: run._id,
+        version: index + 1,
+        type: run.module,
+        status: run.status,
+        creditsCharged: toNumber(run.creditsCharged),
+        configVersion: run.configVersion ?? null,
+        promptVersion: run.promptVersion ?? null,
+        createdAt: run.createdAt ?? null,
+        completedAt: run.completedAt ?? null,
+        concepts: conceptsOf(run).map((c, rank) => ({
+          conceptId: c.concept_id ?? null,
+          rank: rank + 1,
+          name: c.name ?? null,
+          rationale: c.rationale ?? null,
+          fitScore: toScore(
+            c.score ??
+              c.fit?.overall_score ??
+              (full?.fit_score?.concept_id === c.concept_id ? full?.fit_score?.overall_score : null),
+          ),
+        })),
+        cost: full?.cost
+          ? { lowUsd: toNumber(full.cost.low_usd), highUsd: toNumber(full.cost.high_usd) }
+          : null,
+      };
+    });
+    return { message: 'Analysis versions fetched successfully', data: versions.reverse() };
+  }
+
+  // ─── API 8: start a new full analysis; its owner is not charged ─
+  async rerunAnalysis(id: string, admin: UserDocument) {
+    const analysisId = await this.requireAnalysis(id);
+    await this.expireStaleRuns(analysisId);
+    const active = await this.aiRunModel.exists({
+      propertyAnalysis: analysisId,
+      module: 'analysis_run',
+      status: { $in: ['pending', 'running'] },
+      createdAt: { $gte: new Date(Date.now() - STALE_RUN_MS) },
+    });
+    if (active) {
+      throw new HttpException('An analysis is already running for this project', HttpStatus.CONFLICT);
+    }
+    const analysis = await this.analysisModel.findById(analysisId).select('user').lean();
+    const owner = analysis?.user ? await this.userModel.findById(analysis.user) : null;
+    return this.aiService.run(owner ?? admin, 'analysis_run', { propertyAnalysisId: id }, admin._id);
+  }
+
+  /**
+   * Marks runs that never got their callback as failed once they are older than STALE_RUN_MS,
+   * so version history stops showing them as in progress. creditsCharged stays null, so a
+   * late callback is still applied and charged as usual.
+   */
+  private async expireStaleRuns(analysisId: Types.ObjectId) {
+    await this.aiRunModel.updateMany(
+      {
+        propertyAnalysis: analysisId,
+        status: { $in: ['pending', 'running'] },
+        createdAt: { $lt: new Date(Date.now() - STALE_RUN_MS) },
+      },
+      {
+        $set: { status: 'failed', completedAt: new Date() },
+        $push: {
+          aiErrors: {
+            module: 'analysis_run',
+            code: 'timed_out',
+            message: `No result from the AI service within ${STALE_RUN_MS / 60000} minutes`,
+            retryable: true,
+          },
+        },
+      },
+    );
+  }
+
+  private async requireAnalysis(id: string) {
+    if (!Types.ObjectId.isValid(id)) {
+      throw new HttpException('Invalid property analysis id', HttpStatus.BAD_REQUEST);
+    }
+    const analysisId = new Types.ObjectId(id);
+    const exists = await this.analysisModel.exists({ _id: analysisId });
+    if (!exists) throw new HttpException('Property analysis not found', HttpStatus.NOT_FOUND);
+    return analysisId;
   }
 }
