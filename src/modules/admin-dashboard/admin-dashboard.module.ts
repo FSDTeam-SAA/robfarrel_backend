@@ -25,5 +25,6 @@ import { AiModule } from '../ai/ai.module';
   ],
   controllers: [AdminDashboardController],
   providers: [AdminDashboardService],
+  exports: [AdminDashboardService],
 })
 export class AdminDashboardModule {}

@@ -5,6 +5,7 @@ import { NotificationService } from './notification.service';
 import { Notification, NotificationSchema } from './schemas/notification.schema';
 import { AuthModule } from '../auth/auth.module';
 import { User, UserSchema } from '../auth/schemas/user.schema';
+import { EmailModule } from '../../infrastructure/email/email.module';
 @Module({
   imports: [
     MongooseModule.forFeature([
@@ -12,6 +13,7 @@ import { User, UserSchema } from '../auth/schemas/user.schema';
       { name: User.name, schema: UserSchema },
     ]),
     AuthModule,
+    EmailModule,
   ],
   controllers: [NotificationController],
   providers: [NotificationService],

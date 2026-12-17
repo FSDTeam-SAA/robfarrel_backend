@@ -1,12 +1,18 @@
 import {
   Controller,
+  Delete,
+  Get,
+  Param,
   Post,
   Body,
+  Req,
   UseGuards,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import type { Request } from 'express';
 import { AuthService } from './auth.service';
+import { clientInfo } from '../../common/utils/client-info.util';
 import {
   RegisterDto,
   LoginDto,
@@ -35,15 +41,15 @@ export class AuthController {
   @Public()
   @Post('login')
   @HttpCode(HttpStatus.OK)
-  login(@Body() dto: LoginDto) {
-    return this.authService.login(dto);
+  login(@Body() dto: LoginDto, @Req() req: Request) {
+    return this.authService.login(dto, clientInfo(req));
   }
 
   @Public()
   @Post('refresh-access-token')
   @HttpCode(HttpStatus.OK)
-  refreshAccessToken(@Body() dto: RefreshTokenDto) {
-    return this.authService.refreshAccessToken(dto);
+  refreshAccessToken(@Body() dto: RefreshTokenDto, @Req() req: Request) {
+    return this.authService.refreshAccessToken(dto, clientInfo(req));
   }
 
   @Public()
@@ -74,14 +80,27 @@ export class AuthController {
   changePassword(
     @CurrentUser('_id') userId: string,
     @Body() dto: ChangePasswordDto,
+    @Req() req: any,
   ) {
-    return this.authService.changePassword(userId, dto);
+    return this.authService.changePassword(userId, dto, req.sessionId);
   }
 
   @UseGuards(JwtAuthGuard)
   @Post('logout')
   @HttpCode(HttpStatus.OK)
-  logout(@CurrentUser('_id') userId: string) {
-    return this.authService.logout(userId);
+  logout(@CurrentUser('_id') userId: string, @Req() req: any) {
+    return this.authService.logout(userId, req.sessionId);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Get('sessions')
+  listSessions(@CurrentUser('_id') userId: string, @Req() req: any) {
+    return this.authService.listSessions(userId, req.sessionId);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Delete('sessions/:id')
+  revokeSession(@CurrentUser('_id') userId: string, @Param('id') id: string) {
+    return this.authService.revokeSession(userId, id);
   }
 }

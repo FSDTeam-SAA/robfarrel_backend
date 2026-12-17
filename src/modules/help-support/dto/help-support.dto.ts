@@ -5,6 +5,7 @@ import {
   IsOptional,
   ValidateIf,
   IsIn,
+  IsMongoId,
 } from 'class-validator';
 import { SupportTopic } from '../../../common/enums/support-topic.enum';
 import { SupportPriority } from '../../../common/enums/support-priority.enum';
@@ -24,6 +25,9 @@ export class CreateTicketDto {
 
   @IsEnum(SupportPriority)
   priority: SupportPriority;
+
+  /** One of the customer's own properties */
+  @IsOptional() @IsMongoId() project?: string;
 }
 
 export class AddReplyDto {

@@ -2,6 +2,8 @@ import { Injectable, HttpException, HttpStatus } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { User, UserDocument } from '../auth/schemas/user.schema';
+import { Session, SessionDocument } from '../auth/schemas/session.schema';
+import { detectFileKind, removeTempFiles } from '../../common/uploads/file-signature.util';
 import { RoleType } from '../../common/enums/role.enum';
 import { createFilter, createPaginationInfo, createMeta } from '../../common/utils/pagination.util';
 import { GetUsersQueryDto, UpdateUserDto, AdminUpdateUserDto, SuspendUserDto } from './dto/user.dto';
@@ -15,6 +17,7 @@ const SELECT_FIELDS = USER_LIST_FIELDS;
 export class UserService {
   constructor(
     @InjectModel(User.name) private readonly userModel: Model<UserDocument>,
+    @InjectModel(Session.name) private readonly sessionModel: Model<SessionDocument>,
     private readonly cloudinaryService: CloudinaryService,
   ) {}
 
@@ -86,6 +89,44 @@ export class UserService {
     const deleted = await this.userModel.findByIdAndDelete(userId);
     if (!deleted) throw new HttpException('User not found', HttpStatus.NOT_FOUND);
     return { message: 'Your account has been deleted', data: null };
+  }
+
+
+  // ─── Company Logo ───────────────
+
+  async setLogo(userId: string, file: Express.Multer.File) {
+    try {
+      const format = detectFileKind(file.path, file.originalname);
+      if (format !== 'jpeg' && format !== 'png') {
+        throw new HttpException('The logo must be a JPG or PNG image', HttpStatus.BAD_REQUEST);
+      }
+      const user = await this.userModel.findById(userId);
+      if (!user) throw new HttpException('User not found', HttpStatus.NOT_FOUND);
+
+      const result = await this.cloudinaryService.upload(
+        file.path,
+        `${user._id}-${Date.now()}`,
+        'company-logo',
+      );
+      const previous = user.companyLogo;
+      const updated = await this.userModel
+        .findByIdAndUpdate(userId, { companyLogo: result.url }, { new: true })
+        .select(SELECT_FIELDS);
+      if (previous) await this.cloudinaryService.delete(previous);
+      return { message: 'Company logo updated successfully', data: updated };
+    } finally {
+      removeTempFiles([file]);
+    }
+  }
+
+  async deleteLogo(userId: string) {
+    const user = await this.userModel.findById(userId);
+    if (!user) throw new HttpException('User not found', HttpStatus.NOT_FOUND);
+    if (user.companyLogo) await this.cloudinaryService.delete(user.companyLogo);
+    const updated = await this.userModel
+      .findByIdAndUpdate(userId, { companyLogo: '' }, { new: true })
+      .select(SELECT_FIELDS);
+    return { message: 'Company logo removed successfully', data: updated };
   }
 
 
@@ -306,6 +347,7 @@ export class UserService {
       .findByIdAndUpdate(id, { isSuspended, ...(isSuspended && { refreshToken: null }) }, { new: true })
       .select('-password -refreshToken -__v');
     if (!user) throw new HttpException('User not found', HttpStatus.NOT_FOUND);
+    if (isSuspended) await this.sessionModel.deleteMany({ user: user._id });
     return { message: isSuspended ? 'User suspended' : 'User activated', data: user };
   }
 }

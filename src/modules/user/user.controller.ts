@@ -9,12 +9,13 @@ import {
   Query,
   UseGuards,
   UseInterceptors,
+  UploadedFile,
   UploadedFiles,
   HttpCode,
   HttpStatus,
   BadRequestException,
 } from '@nestjs/common';
-import { FileFieldsInterceptor } from '@nestjs/platform-express';
+import { FileFieldsInterceptor, FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -77,6 +78,28 @@ const multerStorage = diskStorage({
   @HttpCode(HttpStatus.OK)
   deleteAccount(@CurrentUser('_id') userId: string) {
     return this.userService.deleteUser(userId);
+  }
+
+  // ─── Company Logo ───────────────
+  @Put('upload-logo')
+  @UseInterceptors(
+    FileInterceptor('companyLogo', {
+      storage: multerStorage,
+      limits: { fileSize: 5 * 1024 * 1024 },
+    }),
+  )
+  setLogo(
+    @CurrentUser('_id') userId: string,
+    @UploadedFile() file?: Express.Multer.File,
+  ) {
+    if (!file) throw new BadRequestException('Company logo is required');
+    return this.userService.setLogo(userId, file);
+  }
+
+  @Delete('upload-logo')
+  @HttpCode(HttpStatus.OK)
+  deleteLogo(@CurrentUser('_id') userId: string) {
+    return this.userService.deleteLogo(userId);
   }
 
   // ─── Single Avatar ──────────────

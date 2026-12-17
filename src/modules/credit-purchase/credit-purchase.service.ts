@@ -98,20 +98,32 @@ export class CreditPurchaseService {
       const session = event.data.object as any;
       const { userId, creditVolume } = session.metadata;
 
-            const transaction = await this.transactionModel.findOne({
-        stripeSessionId: session.id,
-      });
+      // Claimed in one step: Stripe can send the same event twice at once.
+      const transaction = await this.transactionModel.findOneAndUpdate(
+        { stripeSessionId: session.id, status: { $ne: 'completed' } },
+        {
+          $set: {
+            status: 'completed',
+            stripePaymentIntentId: session.payment_intent,
+            completedAt: new Date(),
+          },
+        },
+        { new: true },
+      );
       if (!transaction) return { received: true };
-      if (transaction.status === 'completed') return { received: true };   // ← add here
-
-      transaction.status = 'completed';
-      transaction.stripePaymentIntentId = session.payment_intent;
-      await transaction.save();
 
       // ── Add credits to the buyer's account ──
-      await this.userModel.findByIdAndUpdate(userId, {
-        $inc: { creditBalance: Number(creditVolume) },
-      });
+      const credited = await this.userModel
+        .findByIdAndUpdate(
+          userId,
+          { $inc: { creditBalance: Number(creditVolume) } },
+          { new: true },
+        )
+        .select('creditBalance');
+      await this.transactionModel.updateOne(
+        { _id: transaction._id },
+        { $set: { balanceAfter: credited?.creditBalance ?? null } },
+      );
 
       await this.notifications.create({
         user: userId,
@@ -120,6 +132,13 @@ export class CreditPurchaseService {
         title: 'Credits Added',
         message: `${creditVolume} credits have been added to your account balance.`,
       });
+
+      void this.notifications.emailUser(userId, 'billing', 'Your credit purchase receipt', [
+        `${creditVolume} credits were added to your account.`,
+        `Amount paid: $${transaction.amountPaid} USD`,
+        `Receipt number: ${transaction._id}`,
+        `Date: ${new Date().toISOString().slice(0, 10)}`,
+      ]);
 
       const buyer = await this.userModel.findById(userId).select('name email');
       await this.notifications.notifyAdmins({

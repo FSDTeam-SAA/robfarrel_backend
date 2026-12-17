@@ -27,6 +27,8 @@ import { NotificationService } from '../notification/notification.service';
 import { NotificationType } from '../../common/enums/notification-type.enum';
 
 const FINAL_STATUSES = ['completed', 'partial', 'failed'];
+/** Users are warned when a run takes their balance below this */
+const LOW_CREDIT_THRESHOLD = 10;
 
 /**
  * Frontend → backend → AI service → backend (store + burn credits) → frontend.
@@ -48,7 +50,11 @@ export class AiService {
     private readonly notifications: NotificationService,
   ) {}
 
-  async run(user: UserDocument, key: AiModuleKey, dto: Record<string, any>) {
+  async run(
+    user: Pick<UserDocument, '_id' | 'role'>,
+    key: AiModuleKey,
+    dto: Record<string, any>,
+  ) {
     const definition = AI_MODULES[key];
     const isAsync = definition.mode === 'async';
     if (!this.aiClient.isConfigured) {
@@ -70,6 +76,7 @@ export class AiService {
     let propertyAnalysisId: Types.ObjectId | null = null;
     if (definition.usesProject) {
       const resolved = await this.resolveProject(
+        user,
         dto.propertyAnalysisId,
         dto.project,
       );
@@ -92,6 +99,9 @@ export class AiService {
       request,
     });
 
+    // Set before the AI call: its callback may finish the run before this request ends.
+    if (key === 'analysis_run') await this.setPropertyStatus(run, 'in_progress');
+
     let envelope: AiEnvelope;
     try {
       envelope = await this.aiClient.post(definition.path, request);
@@ -102,6 +112,7 @@ export class AiService {
       ];
       run.completedAt = new Date();
       await run.save();
+      await this.settlePropertyStatus(run);
       throw err;
     }
 
@@ -119,7 +130,7 @@ export class AiService {
     }
 
     await this.applyEnvelope(run, envelope);
-    await this.creditBurn.chargeRun(run);
+    await this.chargeRun(run);
     return { message: `AI ${key} completed`, data: this.summary(run, true) };
   }
 
@@ -162,8 +173,11 @@ export class AiService {
       if (run.module === 'visualize')
         await this.storeVisualizations(run, envelope);
       await this.applyEnvelope(run, envelope);
-      await this.creditBurn.chargeRun(run);
+      await this.chargeRun(run);
+      await this.settlePropertyStatus(run);
       await this.notifyRun(run);
+      // Not awaited: the AI service is waiting for this callback's response.
+      void this.renderTopConcepts(run);
     }
     return {
       message: 'Callback received',
@@ -191,10 +205,17 @@ export class AiService {
     const filter: Record<string, any> = { user: user._id };
     if (query.module) filter.module = query.module;
     if (query.status) filter.status = query.status;
+    if (query.propertyAnalysisId) {
+      filter.propertyAnalysis = new Types.ObjectId(query.propertyAnalysisId);
+    }
     const [runs, total] = await Promise.all([
       this.aiRunModel
         .find(filter)
-        .select('-request -results -usage')
+        .select(
+          'module status jobId propertyAnalysis totalTokens creditsCharged createdAt completedAt ' +
+            'results.concepts.concept_id results.concepts.name results.concepts.score ' +
+            'results.fit_score.overall_score request.concept_id',
+        )
         .sort({ createdAt: -1 })
         .skip((page - 1) * limit)
         .limit(limit),
@@ -203,11 +224,15 @@ export class AiService {
     return {
       message: 'AI runs fetched successfully',
       meta: createMeta(page, limit, total),
-      data: { runs, paginationInfo: createPaginationInfo(page, limit, total) },
+      data: {
+        runs: runs.map((run) => this.listItem(run)),
+        paginationInfo: createPaginationInfo(page, limit, total),
+      },
     };
   }
 
   private async resolveProject(
+    user: Pick<UserDocument, '_id' | 'role'>,
     propertyAnalysisId?: string,
     project?: Record<string, any>,
   ) {
@@ -217,7 +242,8 @@ export class AiService {
       const analysis = await this.propertyAnalysisModel
         .findById(propertyAnalysisId)
         .lean();
-      if (!analysis)
+      // Someone else's property answers 404, the same as a missing one.
+      if (!analysis || String(analysis.user) !== String(user._id))
         throw new HttpException(
           'Property analysis not found',
           HttpStatus.NOT_FOUND,
@@ -260,6 +286,81 @@ export class AiService {
     run.markModified('results');
     run.markModified('usage');
     await run.save();
+  }
+
+  /** Burn the run's credits and warn once when the balance drops below the threshold. */
+  private async chargeRun(run: AiRunDocument) {
+    const usage = await this.creditBurn.chargeRun(run);
+    if (
+      !usage ||
+      usage.balanceBefore < LOW_CREDIT_THRESHOLD ||
+      usage.balanceAfter >= LOW_CREDIT_THRESHOLD
+    )
+      return;
+    const message = `You have ${usage.balanceAfter} credit(s) left. Top up to keep running analyses.`;
+    await this.notifications.create({
+      user: run.user,
+      refId: run._id,
+      type: NotificationType.LOW_CREDIT,
+      title: 'Low Credit Balance',
+      message,
+    });
+    void this.notifications.emailUser(run.user, 'lowCredit', 'Your credit balance is low', [
+      message,
+    ]);
+  }
+
+  /**
+   * After an analysis ends the property is completed when it has results to show (from this run or
+   * an earlier one), otherwise a draft again so its owner can correct the details.
+   */
+  private async settlePropertyStatus(run: AiRunDocument) {
+    if (run.module !== 'analysis_run' || !run.propertyAnalysis) return;
+    const hasResults = await this.aiRunModel.exists({
+      propertyAnalysis: run.propertyAnalysis,
+      module: 'analysis_run',
+      status: { $in: ['completed', 'partial'] },
+    });
+    await this.setPropertyStatus(run, hasResults ? 'completed' : 'draft');
+  }
+
+  private async setPropertyStatus(run: AiRunDocument, status: string) {
+    if (!run.propertyAnalysis) return;
+    await this.propertyAnalysisModel.updateOne(
+      { _id: run.propertyAnalysis },
+      { $set: { status } },
+    );
+  }
+
+  /** After an analysis, render its top concepts from the property's main photo. Never throws. */
+  private async renderTopConcepts(run: AiRunDocument) {
+    const limit = this.configService.get<number>('ai.autoRenderConcepts') ?? 0;
+    const finished = run.status === 'completed' || run.status === 'partial';
+    const concepts: any[] = Array.isArray(run.results?.concepts) ? run.results.concepts : [];
+    if (run.module !== 'analysis_run' || !finished || !limit || !concepts.length) return;
+    if (!run.propertyAnalysis) return;
+    try {
+      const analysis = await this.propertyAnalysisModel.findById(run.propertyAnalysis).lean();
+      const photo = analysis?.assets?.find((asset) => asset.kind === 'main_photo');
+      if (!photo) return;
+      // Claimed atomically, so two deliveries of the same callback cannot render twice.
+      const claim = await this.aiRunModel.updateOne(
+        { _id: run._id, autoRendered: null },
+        { $set: { autoRendered: true } },
+      );
+      if (!claim.modifiedCount) return;
+
+      const role = run.request?.run_type === 'tenant' ? RoleType.TENANT : RoleType.LANDLORD;
+      for (const concept of concepts.slice(0, limit)) {
+        await this.run({ _id: run.user as any, role }, 'visualize', {
+          propertyAnalysisId: String(run.propertyAnalysis),
+          concept_id: concept.concept_id,
+          images: [{ url: photo.url, kind: 'space_photo', image_id: String(photo._id) }],
+        });
+      }
+    } catch (err) {
+      this.logger.warn(`Automatic renderings stopped for run ${run._id}: ${errorMessage(err)}`);
+    }
   }
 
   /** Move base64 renders to Cloudinary so MongoDB stores URLs, not megabytes of image data. */
@@ -337,6 +438,12 @@ export class AiService {
           title: 'Property Analysis Ready',
           message: `Your analysis${place} is complete.`,
         });
+        void this.notifications.emailUser(
+          run.user,
+          'analysisCompleted',
+          'Your property analysis is ready',
+          [`Your analysis${place} is complete. Open your dashboard to see the results.`],
+        );
       } else {
         const count = (run.results?.image_urls ?? run.results?.images_base64 ?? []).length;
         await this.notifications.create({
@@ -350,6 +457,20 @@ export class AiService {
     } catch (err) {
       this.logger.error(`Run notification failed: ${errorMessage(err)}`);
     }
+  }
+
+  /** List row: the run plus the headline numbers the version history shows. */
+  private listItem(run: AiRunDocument) {
+    const concepts = run.results?.concepts;
+    const top = Array.isArray(concepts) ? concepts[0] : null;
+    const score = run.results?.fit_score?.overall_score ?? top?.score;
+    return {
+      ...this.summary(run),
+      completedAt: run.completedAt ?? null,
+      conceptId: run.request?.concept_id ?? null,
+      topConcept: top ? { id: top.concept_id, name: top.name } : null,
+      fitScore: typeof score === 'number' ? Math.round(score) : null,
+    };
   }
 
   private summary(run: AiRunDocument, withResults = false) {

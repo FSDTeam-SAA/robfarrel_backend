@@ -20,6 +20,13 @@ export default registerAs('ai', () => ({
   minCreditsToRun: int(process.env.AI_MIN_CREDITS_TO_RUN, 1),
   /** Timeout for synchronous AI calls */
   requestTimeoutMs: int(process.env.AI_REQUEST_TIMEOUT_MS, 180000),
+  /** Read-only token the AI service sends when it lists property analyses (its BACKEND_API_TOKEN) */
+  backendReadToken: process.env.AI_BACKEND_READ_TOKEN || '',
+  /** Top concepts rendered automatically after an analysis when the property has a main photo; 0 turns it off */
+  autoRenderConcepts: Math.min(
+    3,
+    Math.max(0, Number.parseInt(process.env.AI_AUTO_RENDER_CONCEPTS ?? '3', 10) || 0),
+  ),
   /** Callbacks with an older X-Signature-Timestamp are rejected */
   callbackMaxAgeSeconds: int(process.env.AI_CALLBACK_MAX_AGE_SECONDS, 300),
 }));

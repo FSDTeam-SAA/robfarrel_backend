@@ -12,6 +12,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { RawBodyRequest } from '@nestjs/common';
+import { SkipThrottle } from '@nestjs/throttler';
 import type { Request } from 'express';
 import { AiService } from './ai.service';
 import { CreditBurnService } from './credit-burn.service';
@@ -101,12 +102,15 @@ export class AiController {
     return this.aiService.run(user, 'analysis_run', dto);
   }
 
+  /** The website polls the two run routes every few seconds while a job is active. */
   @Get('runs')
+  @SkipThrottle()
   listRuns(@CurrentUser() user: UserDocument, @Query() query: AiRunsQueryDto) {
     return this.aiService.listRuns(user, query);
   }
 
   @Get('runs/:id')
+  @SkipThrottle()
   @Roles(RoleType.LANDLORD, RoleType.TENANT, RoleType.ADMIN)
   getRun(@CurrentUser() user: UserDocument, @Param('id') id: string) {
     return this.aiService.getRun(user, id);
@@ -143,6 +147,16 @@ export class CreditUsageController {
     @Query() query: CreditUsageQueryDto,
   ) {
     return this.creditBurn.getMyUsage(String(userId), query);
+  }
+
+  /** AI runs and credit purchases in one list, newest first. */
+  @Get('me/ledger')
+  @Roles(RoleType.LANDLORD, RoleType.TENANT)
+  getMyLedger(
+    @CurrentUser('_id') userId: string,
+    @Query() query: CreditUsageQueryDto,
+  ) {
+    return this.creditBurn.getMyLedger(String(userId), query);
   }
 
   @Get()

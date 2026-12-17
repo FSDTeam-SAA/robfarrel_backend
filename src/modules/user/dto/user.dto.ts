@@ -4,8 +4,15 @@ import {
   IsDateString,
   IsEnum,
   IsBoolean,
+  ValidateNested,
 } from 'class-validator';
-import { Transform } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
+
+export class NotificationPreferencesDto {
+  @IsBoolean() analysisCompleted: boolean;
+  @IsBoolean() lowCredit: boolean;
+  @IsBoolean() billing: boolean;
+}
 
 export class UpdateUserDto {
   @IsOptional() @IsString() name?: string;
@@ -21,6 +28,11 @@ export class UpdateUserDto {
   @IsOptional() @IsString() roadArea?: string;
   @IsOptional() @IsString() postalCode?: string;
   @IsOptional() @IsString() taxId?: string;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => NotificationPreferencesDto)
+  notificationPreferences?: NotificationPreferencesDto;
 }
 
 export class GetUsersQueryDto {

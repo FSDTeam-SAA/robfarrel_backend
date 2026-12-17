@@ -8,14 +8,11 @@ import {
   Body,
   UseGuards,
   UseInterceptors,
-  UploadedFile,
+  UploadedFiles,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
-import { diskStorage } from 'multer';
-import * as path from 'path';
-import * as fs from 'fs';
+import { FilesInterceptor } from '@nestjs/platform-express';
 import { HelpSupportService } from './help-support.service';
 import {
   CreateTicketDto,
@@ -28,18 +25,14 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { RoleType } from '../../common/enums/role.enum';
+import { tempDiskStorage } from '../../common/uploads/multer-storage';
 
-const multerStorage = diskStorage({
-  destination: (_req, _file, cb) => {
-    const folder = 'uploads/files';
-    fs.mkdirSync(folder, { recursive: true });
-    cb(null, folder);
-  },
-  filename: (_req, file, cb) => {
-    const unique = `${Date.now()}-${Math.round(Math.random() * 1e9)}${path.extname(file.originalname)}`;
-    cb(null, unique);
-  },
-});
+/** Up to 5 files of 10 MB in the `attachment` field; JSON bodies pass through untouched. */
+const attachments = () =>
+  FilesInterceptor('attachment', 5, {
+    storage: tempDiskStorage(),
+    limits: { fileSize: 10 * 1024 * 1024 },
+  });
 
 @Controller('help-support')
 @UseGuards(JwtAuthGuard)
@@ -50,14 +43,14 @@ export class HelpSupportController {
   @Post()
   @UseGuards(RolesGuard)
   @Roles(RoleType.LANDLORD, RoleType.TENANT)
-  @UseInterceptors(FileInterceptor('attachment', { storage: multerStorage }))
+  @UseInterceptors(attachments())
   @HttpCode(HttpStatus.CREATED)
   create(
     @CurrentUser('_id') userId: string,
     @Body() dto: CreateTicketDto,
-    @UploadedFile() file?: Express.Multer.File,
+    @UploadedFiles() files?: Express.Multer.File[],
   ) {
-    return this.helpSupportService.create(userId, dto, file);
+    return this.helpSupportService.create(userId, dto, files);
   }
 
   // ─── Landlord/Tenant: My tickets ────────────────────────
@@ -92,15 +85,25 @@ export class HelpSupportController {
     return this.helpSupportService.updateStatus(id, dto);
   }
 
+  // ─── Landlord/Tenant: Mark own ticket as resolved ───────
+  @Put(':id/resolve')
+  @UseGuards(RolesGuard)
+  @Roles(RoleType.LANDLORD, RoleType.TENANT)
+  resolve(@Param('id') id: string, @CurrentUser('_id') userId: string) {
+    return this.helpSupportService.resolveOwn(id, userId);
+  }
+
   // ─── Shared: Add reply ───────────────────────────────────
   @Post(':id/reply')
+  @UseInterceptors(attachments())
   addReply(
     @Param('id') id: string,
     @CurrentUser('_id') userId: string,
     @CurrentUser('role') role: RoleType,
     @Body() dto: AddReplyDto,
+    @UploadedFiles() files?: Express.Multer.File[],
   ) {
-    return this.helpSupportService.addReply(id, userId, role, dto);
+    return this.helpSupportService.addReply(id, userId, role, dto, files);
   }
 
   // ─── Shared: Single ticket detail (owner or admin) ─────

@@ -96,6 +96,44 @@ function annualRentPsf(lease: any, sqft?: number): number | undefined {
   return undefined;
 }
 
+/** "$45/SF" -> 45. Text such as "Turnkey" or "Negotiable" has no usable amount. */
+function tiAllowancePsf(value: unknown): number | undefined {
+  const match = String(value ?? '')
+    .replace(/,/g, '')
+    .match(/\d+(?:\.\d+)?/);
+  const amount = match ? Number(match[0]) : 0;
+  return amount > 0 ? amount : undefined;
+}
+
+/** "24 Dedicated + Street" -> 24, "5 per 1,000 SF" -> 5 for every 1,000 SF, "none" -> 0. */
+function parkingSpaces(value: unknown, sqft?: number): number | undefined {
+  const text = String(value ?? '').replace(/,/g, '').trim();
+  if (!text) return undefined;
+  if (NONE.has(norm(text))) return 0;
+  const ratio = text.match(/(\d+(?:\.\d+)?)\s*(?:\/|per|:)\s*1000\b/i);
+  if (ratio) return sqft ? Math.round((Number(ratio[1]) * sqft) / 1000) : undefined;
+  const count = text.match(/\d+/);
+  return count ? Number(count[0]) : undefined;
+}
+
+/** What the plumbing answers say about the infrastructure; unanswered stays unknown. */
+function plumbingInfrastructure(plumbing: any) {
+  const condition = norm(plumbing?.condition);
+  const needsMore = norm(plumbing?.requires_additional_plumbing);
+  const work: string[] = Array.isArray(plumbing?.work_needed) ? plumbing.work_needed : [];
+  const has_heavy_plumbing =
+    condition === 'none' || condition === 'significant_work' || needsMore === 'yes'
+      ? false
+      : condition === 'functional' && needsMore === 'no'
+        ? true
+        : undefined;
+  return {
+    has_heavy_plumbing,
+    // Listed as work still to be done, so the space does not have one yet.
+    has_grease_trap: work.some((item) => norm(item).includes('grease_trap')) ? false : undefined,
+  };
+}
+
 export function mapPropertyAnalysisToProject(
   analysis: any,
 ): Record<string, any> {
@@ -137,9 +175,12 @@ export function mapPropertyAnalysisToProject(
         : NONE.has(sprinkler)
           ? false
           : undefined,
+      ...plumbingInfrastructure(systems.plumbing),
     },
+    parking_spaces: parkingSpaces(space.parking_availability, sqft),
     signage: signage ? !NONE.has(signage) : undefined,
     asking_rent_psf: annualRentPsf(lease, sqft),
+    ti_allowance_psf: tiAllowancePsf(lease.tenant_improvement_level),
     landlord_work: contribution
       ? [
           {

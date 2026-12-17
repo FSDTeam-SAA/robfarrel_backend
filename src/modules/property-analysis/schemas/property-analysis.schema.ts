@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Types } from 'mongoose';
+import { PropertyAsset, PropertyAssetSchema } from './property-asset.schema';
 
 @Schema({ _id: false })
 export class PropertyInfo {
@@ -123,7 +124,23 @@ export class PropertyAnalysis {
 
   @Prop({ type: AnalysisPreferences, default: () => ({}) })
   analysis_preferences?: AnalysisPreferences;
+
+  /** Photos and floor plans; changed only through the /assets routes */
+  @Prop({ type: [PropertyAssetSchema], default: [] })
+  assets?: PropertyAsset[];
+
+  /** Capability token of the public report link; never returned by the normal routes */
+  @Prop({ type: String, default: null, select: false })
+  shareToken?: string | null;
+
+  @Prop({ type: Date, default: null })
+  shareExpiresAt?: Date | null;
 }
 
 export const PropertyAnalysisSchema = SchemaFactory.createForClass(PropertyAnalysis);
+PropertyAnalysisSchema.index({ user: 1, createdAt: -1 });
+PropertyAnalysisSchema.index(
+  { shareToken: 1 },
+  { partialFilterExpression: { shareToken: { $type: 'string' } } },
+);
 export type PropertyAnalysisDocument = HydratedDocument<PropertyAnalysis>;

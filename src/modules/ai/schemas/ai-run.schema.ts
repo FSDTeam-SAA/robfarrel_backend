@@ -41,6 +41,9 @@ export class AiRun {
 
   @Prop({ type: MongooseSchema.Types.Mixed, default: null }) results?: any;
 
+  /** Set once when an analysis has queued its automatic concept renderings */
+  @Prop({ type: Boolean, default: null }) autoRendered?: boolean | null;
+
   /** AI module errors ({ module, code, message, retryable }); `errors` is reserved by Mongoose */
   @Prop({ type: [MongooseSchema.Types.Mixed], default: [] }) aiErrors: any[];
 
@@ -58,4 +61,5 @@ export class AiRun {
 }
 
 export const AiRunSchema = SchemaFactory.createForClass(AiRun);
+AiRunSchema.index({ propertyAnalysis: 1, createdAt: -1 });
 export type AiRunDocument = HydratedDocument<AiRun>;

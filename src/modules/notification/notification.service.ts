@@ -5,7 +5,8 @@ import { Notification, NotificationDocument } from './schemas/notification.schem
 import { NotificationType } from '../../common/enums/notification-type.enum';
 import { NotificationQueryDto } from './dto/notification.dto';
 import { createMeta, createPaginationInfo } from '../../common/utils/pagination.util';
-import { User, UserDocument } from '../auth/schemas/user.schema';
+import { NotificationPreferences, User, UserDocument } from '../auth/schemas/user.schema';
+import { EmailService } from '../../infrastructure/email/email.service';
 import { RoleType } from '../../common/enums/role.enum';
 export interface CreateNotificationInput {
   user: string | Types.ObjectId;
@@ -15,6 +16,9 @@ export interface CreateNotificationInput {
   refId?: string | Types.ObjectId | null;
 }
 
+const escapeHtml = (value: string) =>
+  value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
 @Injectable()
 export class NotificationService {
   private readonly logger = new Logger(NotificationService.name);
@@ -23,6 +27,7 @@ export class NotificationService {
     @InjectModel(Notification.name)
     private readonly notificationModel: Model<NotificationDocument>,
     @InjectModel(User.name) private readonly userModel: Model<UserDocument>,
+    private readonly email: EmailService,
   ) {}
   /** Called by other modules. Never throws, so a failed notification can't break a payment or AI run. */
   async create(input: CreateNotificationInput) {
@@ -30,6 +35,32 @@ export class NotificationService {
       await this.notificationModel.create(input);
     } catch (err) {
       this.logger.error(`Notification failed: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  /** Email the user unless they turned this kind off. Never throws; does not block the caller. */
+  async emailUser(
+    userId: string | Types.ObjectId,
+    preference: keyof NotificationPreferences,
+    subject: string,
+    lines: string[],
+  ) {
+    try {
+      const user = await this.userModel
+        .findById(userId)
+        .select('name email notificationPreferences')
+        .lean();
+      if (!user || user.notificationPreferences?.[preference] === false) return;
+      const body = [`Hello ${user.name},`, ...lines]
+        .map((line) => `<p>${escapeHtml(line)}</p>`)
+        .join('');
+      await this.email.sendEmail({
+        to: user.email,
+        subject,
+        html: `<div style="font-family:Arial,sans-serif;font-size:14px;color:#0f172a">${body}</div>`,
+      });
+    } catch (err) {
+      this.logger.error(`Email failed: ${err instanceof Error ? err.message : err}`);
     }
   }
 

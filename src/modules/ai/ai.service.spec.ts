@@ -48,8 +48,13 @@ class FakeRunModel {
     return [...this.docs.values()].find((doc) => matches(doc, filter)) ?? null;
   }
 
+  async exists(filter: any) {
+    return this.findOne(filter);
+  }
+
+  /** Match and write in one step, like MongoDB's atomic update. */
   async updateOne(filter: any, update: any) {
-    const doc = await this.findOne(filter);
+    const doc = [...this.docs.values()].find((item) => matches(item, filter));
     if (doc) Object.assign(doc, update.$set);
     return { modifiedCount: doc ? 1 : 0 };
   }
@@ -99,6 +104,7 @@ const CONFIG: Record<string, any> = {
   'ai.tokensPerCredit': 1000,
   'ai.minCreditsToRun': 1,
   'ai.callbackMaxAgeSeconds': 300,
+  'ai.autoRenderConcepts': 3,
 };
 const configService: any = { get: (key: string) => CONFIG[key] };
 
@@ -106,7 +112,7 @@ const analysisId = new Types.ObjectId();
 const userId = new Types.ObjectId();
 const user: any = { _id: userId, role: RoleType.TENANT };
 
-function setup(balance = 10, aiResponse: any = {}) {
+function setup(balance = 10, aiResponse: any = {}, assets: any[] = []) {
   const runs = new FakeRunModel();
   const users = new FakeUserModel({ [String(userId)]: balance });
   const usage = new FakeUsageModel();
@@ -123,9 +129,13 @@ function setup(balance = 10, aiResponse: any = {}) {
     ),
   };
   const analyses = {
+    updateOne: jest.fn(async (..._args: any[]) => ({ modifiedCount: 1 })),
     findById: () => ({
+      select: () => ({ lean: async () => null }),
       lean: async () => ({
         _id: analysisId,
+        user: userId,
+        assets,
         property: {
           address: '1015 S Congress Ave',
           state_county: 'Texas / Travis County',
@@ -140,7 +150,8 @@ function setup(balance = 10, aiResponse: any = {}) {
     })),
   };
   const notifications = {
-    create: jest.fn(async () => ({})),
+    create: jest.fn(async (_input: any) => ({})),
+    emailUser: jest.fn(async () => undefined),
   };
   const service = new AiService(
     runs as any,
@@ -151,7 +162,7 @@ function setup(balance = 10, aiResponse: any = {}) {
     configService,
     notifications as any,
   );
-  return { service, runs, users, usage, aiClient, cloudinary, notifications };
+  return { service, analyses, runs, users, usage, aiClient, cloudinary, notifications };
 }
 
 const envelope = (requestId: string, overrides: any = {}) => ({
@@ -264,6 +275,16 @@ describe('AiService sync runs', () => {
     expect(ctx.users.balances[String(userId)]).toBe(10);
   });
 
+  it("answers 404 for someone else's property without calling the AI service", async () => {
+    const ctx = setup(10);
+    const stranger: any = { _id: new Types.ObjectId(), role: RoleType.LANDLORD };
+    ctx.users.balances[String(stranger._id)] = 10;
+    await expect(
+      ctx.service.run(stranger, 'market', { propertyAnalysisId: String(analysisId) }),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(ctx.aiClient.post).not.toHaveBeenCalled();
+  });
+
   it('requires a project source for project-based modules', async () => {
     const ctx = setup(10);
     await expect(ctx.service.run(user, 'market', {})).rejects.toMatchObject({
@@ -350,6 +371,84 @@ describe('AiService async runs and callbacks', () => {
       status: 401,
     });
     expect(ctx.users.balances[String(userId)]).toBe(10);
+  });
+
+  async function finishAnalysis(ctx: ReturnType<typeof setup>, deliveries = 1) {
+    ctx.aiClient.post.mockImplementation(async (_p: string, body: any) => ({
+      request_id: body.request_id,
+      job_id: 'job-1',
+      status: 'accepted',
+    }));
+    await ctx.service.run(user, 'analysis_run', { propertyAnalysisId: String(analysisId) });
+    const requestId = (ctx.aiClient.post.mock.calls[0] as any[])[1].request_id;
+    const concepts = ['a', 'b', 'c', 'd'].map((id) => ({ concept_id: id, name: id, score: 80 }));
+    const { raw, ts, sig } = signed(envelope(requestId, { results: { concepts } }));
+    await Promise.all(
+      Array.from({ length: deliveries }, () => ctx.service.handleCallback(raw, ts, sig)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return ctx.aiClient.post.mock.calls.filter(([path]: any[]) => path === '/v1/visualize');
+  }
+
+  it('renders the top three concepts once from the main photo', async () => {
+    const photo = { _id: 'p1', kind: 'main_photo', url: 'https://res.cloudinary.com/x/a.jpg' };
+    const renders = await finishAnalysis(setup(50, {}, [photo]), 2);
+    expect(renders.map(([, body]: any[]) => body.concept_id)).toEqual(['a', 'b', 'c']);
+    expect((renders[0] as any[])[1].images).toEqual([
+      { url: photo.url, kind: 'space_photo', image_id: 'p1' },
+    ]);
+  });
+
+  const statuses = (ctx: ReturnType<typeof setup>) =>
+    ctx.analyses.updateOne.mock.calls.map(([, update]: any[]) => update.$set.status);
+
+  it('marks the property in progress, then completed', async () => {
+    const ctx = setup(50);
+    await finishAnalysis(ctx);
+    expect(statuses(ctx)).toEqual(['in_progress', 'completed']);
+  });
+
+  it('puts the property back to draft when its only analysis fails', async () => {
+    const ctx = setup(50);
+    ctx.aiClient.post.mockImplementation(async (_p: string, body: any) => ({
+      request_id: body.request_id,
+      job_id: 'job-1',
+      status: 'accepted',
+    }));
+    await ctx.service.run(user, 'analysis_run', { propertyAnalysisId: String(analysisId) });
+    const requestId = (ctx.aiClient.post.mock.calls[0] as any[])[1].request_id;
+    const { raw, ts, sig } = signed(
+      envelope(requestId, { status: 'failed', results: null, usage: [], total_tokens: 0 }),
+    );
+    await ctx.service.handleCallback(raw, ts, sig);
+    expect(statuses(ctx)).toEqual(['in_progress', 'draft']);
+    expect(ctx.users.balances[String(userId)]).toBe(50);
+  });
+
+  it('puts the property back to draft when the AI service refuses the job', async () => {
+    const ctx = setup(50);
+    ctx.aiClient.post.mockRejectedValue(new HttpException('AI service: down', 503));
+    await expect(
+      ctx.service.run(user, 'analysis_run', { propertyAnalysisId: String(analysisId) }),
+    ).rejects.toMatchObject({ status: 503 });
+    expect(statuses(ctx)).toEqual(['in_progress', 'draft']);
+  });
+
+  it('does not render without a main photo', async () => {
+    expect(await finishAnalysis(setup(50))).toHaveLength(0);
+  });
+
+  it('warns once when the balance drops below ten credits', async () => {
+    const ctx = setup(11);
+    await finishAnalysis(ctx); // burns 3: 11 -> 8
+    const low = ctx.notifications.create.mock.calls.filter(([n]) => n.type === 'LOW_CREDIT');
+    expect(low).toHaveLength(1);
+    expect(ctx.notifications.emailUser).toHaveBeenCalledWith(
+      userId,
+      'lowCredit',
+      expect.any(String),
+      expect.any(Array),
+    );
   });
 
   it('caps the burn at the remaining balance', async () => {

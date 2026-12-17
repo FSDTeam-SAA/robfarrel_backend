@@ -323,12 +323,16 @@ export class AdminDashboardService {
         rank: index + 1,
         name: c.name ?? null,
         rationale: c.rationale ?? null,
+        fit: c.fit ?? fitByConcept.get(conceptId) ?? null,
         fitScore: toScore(c.score ?? c.fit?.overall_score ?? fitByConcept.get(conceptId)?.overall_score),
         cost: cost
           ? {
               lowUsd: toNumber(cost.low_usd),
               highUsd: toNumber(cost.high_usd),
               creditsUsd: toNumber(cost.credits_usd),
+              baseLowUsd: toNumber(cost.base_low_usd),
+              baseHighUsd: toNumber(cost.base_high_usd),
+              conditionMultiplier: toNumber(cost.condition_multiplier),
               drivers: Array.isArray(cost.drivers) ? cost.drivers : [],
             }
           : null,
@@ -391,7 +395,8 @@ export class AdminDashboardService {
         tract: area(m.demographics?.tract),
         county: area(m.demographics?.county),
         competitorCountsByRadius: Object.entries(m.competitor_counts_by_radius ?? {})
-          .map(([miles, count]) => ({ miles: Number(miles), count: toNumber(count) ?? 0 }))
+          // The AI service names these "0.5_miles"
+          .map(([miles, count]) => ({ miles: parseFloat(miles), count: toNumber(count) ?? 0 }))
           .filter((row) => Number.isFinite(row.miles))
           .sort((a, b) => a.miles - b.miles),
         competitors: competitors.map((c, index) => {

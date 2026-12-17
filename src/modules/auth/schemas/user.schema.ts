@@ -18,6 +18,16 @@ export class Address {
 export const AddressSchema = SchemaFactory.createForClass(Address);
 
 
+@Schema({ _id: false })
+export class NotificationPreferences {
+  @Prop({ default: true }) analysisCompleted: boolean;
+  @Prop({ default: true }) lowCredit: boolean;
+  @Prop({ default: true }) billing: boolean;
+}
+
+export const NotificationPreferencesSchema = SchemaFactory.createForClass(NotificationPreferences);
+
+
 @Schema({ timestamps: true })
 export class User {
   @Prop({ required: true }) name: string;
@@ -45,6 +55,11 @@ export class User {
   @Prop({ default: '' })               profileImage?: string;
   @Prop({ type: [String], default: [] }) multiProfileImage: string[];
   @Prop({ default: '' })               pdfFile?: string;
+  @Prop({ default: '' })               companyLogo?: string;
+
+  /** Which emails the user wants; in-app notifications are always created */
+  @Prop({ type: NotificationPreferencesSchema, default: () => ({}) })
+  notificationPreferences?: NotificationPreferences;
 
   @Prop({ default: null })  otp?: string;
   @Prop({ default: null })  otpExpires?: Date;
@@ -53,7 +68,9 @@ export class User {
   @Prop({ default: false }) isVerified: boolean;
   @Prop({ default: false }) isSuspended: boolean;
 
+  /** Legacy single refresh token; sign-ins now live in the Session collection */
   @Prop({ default: null }) refreshToken?: string;
+  @Prop({ type: Date, default: null }) passwordChangedAt?: Date | null;
   @Prop({ default: 0 }) creditBalance: number;
 
   @Prop({ default: false }) hasActiveSubscription: boolean;
@@ -75,6 +92,7 @@ export type UserDocument = HydratedDocument<User>;   // This is similer to IUser
 
 UserSchema.pre('save', async function (next) {
   if (!this.isModified('password')) return next();
+  if (!this.isNew) this.passwordChangedAt = new Date();
   this.password = await bcrypt.hash(this.password, BCRYPT_ROUNDS);
   next();
 });

@@ -88,6 +88,7 @@ export class AiRunsQueryDto {
   limit?: number = 10;
   @IsOptional() @IsString() module?: string;
   @IsOptional() @IsString() status?: string;
+  @IsOptional() @IsMongoId() propertyAnalysisId?: string;
 }
 
 export class CreditUsageQueryDto {

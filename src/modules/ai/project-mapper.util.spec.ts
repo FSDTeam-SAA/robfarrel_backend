@@ -74,6 +74,42 @@ describe('mapPropertyAnalysisToProject', () => {
   });
 });
 
+describe('lease, parking and plumbing facts', () => {
+  const map = (parts: any) =>
+    mapPropertyAnalysisToProject({ property: { square_footage_sf: 2000 }, ...parts });
+
+  it.each([
+    ['45', 45],
+    ['$45/SF', 45],
+    ['Turnkey', undefined],
+    ['0', undefined],
+  ])('reads the TI allowance %s', (value, expected) => {
+    expect(map({ lease_terms: { tenant_improvement_level: value } }).ti_allowance_psf).toBe(expected);
+  });
+
+  it.each([
+    ['24 Dedicated + Street', 24],
+    ['5 per 1,000 SF', 10],
+    ['4/1000', 8],
+    ['none', 0],
+    ['Street parking', undefined],
+  ])('reads parking %s', (value, expected) => {
+    expect(map({ space_condition: { parking_availability: value } }).parking_spaces).toBe(expected);
+  });
+
+  it('turns plumbing answers into infrastructure facts and leaves unknowns out', () => {
+    const infra = (plumbing: any) => map({ systems: { plumbing } }).infrastructure;
+    expect(infra({ condition: 'functional', requires_additional_plumbing: 'No' })).toEqual({
+      has_heavy_plumbing: true,
+    });
+    expect(infra({ condition: 'none', work_needed: ['Grease Trap / Interceptor'] })).toEqual({
+      has_heavy_plumbing: false,
+      has_grease_trap: false,
+    });
+    expect(infra({ condition: 'unknown' })).toBeUndefined();
+  });
+});
+
 describe('mergeProject', () => {
   it('lets explicit frontend values override mapped ones', () => {
     const merged = mergeProject(mapPropertyAnalysisToProject(analysis), {

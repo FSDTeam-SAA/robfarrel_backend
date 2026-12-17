@@ -3,6 +3,8 @@ import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { User, UserDocument } from '../auth/schemas/user.schema';
+import { CreditTransaction } from '../credit-purchase/schemas/credit-transaction.schema';
+import { PropertyAnalysis } from '../property-analysis/schemas/property-analysis.schema';
 import { AiRun, AiRunDocument } from './schemas/ai-run.schema';
 import {
   CreditUsage,
@@ -138,6 +140,100 @@ export class CreditBurnService {
         totals: this.totalsOf(totals),
         usage: result.usage,
         paginationInfo: result.paginationInfo,
+      },
+    };
+  }
+
+  // ─── User: AI runs and purchases in one list ───────────
+  async getMyLedger(userId: string, query: CreditUsageQueryDto) {
+    const page = Number(query.page || 1);
+    const limit = Number(query.limit || 10);
+    const user = new Types.ObjectId(userId);
+    const collection = (name: string) =>
+      this.usageModel.db.model(name).collection.name;
+
+    const [result] = await this.usageModel.aggregate([
+      { $match: { user } },
+      {
+        $project: {
+          type: 'usage',
+          module: 1,
+          aiRun: 1,
+          date: '$createdAt',
+          credits: { $multiply: ['$creditsDeducted', -1] },
+          balanceAfter: 1,
+        },
+      },
+      {
+        $unionWith: {
+          coll: collection(CreditTransaction.name),
+          pipeline: [
+            { $match: { user, status: 'completed' } },
+            {
+              $project: {
+                type: 'purchase',
+                date: { $ifNull: ['$completedAt', '$createdAt'] },
+                credits: '$creditsAdded',
+                balanceAfter: { $ifNull: ['$balanceAfter', null] },
+              },
+            },
+          ],
+        },
+      },
+      {
+        $facet: {
+          entries: [
+            { $sort: { date: -1, _id: -1 } },
+            { $skip: (page - 1) * limit },
+            { $limit: limit },
+            {
+              $lookup: {
+                from: this.aiRunModel.collection.name,
+                localField: 'aiRun',
+                foreignField: '_id',
+                pipeline: [{ $project: { propertyAnalysis: 1 } }],
+                as: 'run',
+              },
+            },
+            {
+              $lookup: {
+                from: collection(PropertyAnalysis.name),
+                localField: 'run.propertyAnalysis',
+                foreignField: '_id',
+                pipeline: [
+                  {
+                    $project: {
+                      name: {
+                        $ifNull: ['$property.suite_name', '$property.address'],
+                      },
+                    },
+                  },
+                ],
+                as: 'project',
+              },
+            },
+            {
+              $project: {
+                type: 1,
+                module: 1,
+                date: 1,
+                credits: 1,
+                balanceAfter: 1,
+                project: { $ifNull: [{ $first: '$project' }, null] },
+              },
+            },
+          ],
+          count: [{ $count: 'total' }],
+        },
+      },
+    ]);
+    const total = result?.count[0]?.total ?? 0;
+    return {
+      message: 'Credit ledger fetched successfully',
+      meta: createMeta(page, limit, total),
+      data: {
+        entries: result?.entries ?? [],
+        paginationInfo: createPaginationInfo(page, limit, total),
       },
     };
   }

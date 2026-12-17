@@ -1,7 +1,16 @@
 import { Injectable, HttpException, HttpStatus, ForbiddenException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
-import { HelpSupport, HelpSupportDocument } from './schemas/help-support.schema';
+import { Model, Types } from 'mongoose';
+import {
+  HelpSupport,
+  HelpSupportDocument,
+  SupportAttachment,
+} from './schemas/help-support.schema';
+import {
+  PropertyAnalysis,
+  PropertyAnalysisDocument,
+} from '../property-analysis/schemas/property-analysis.schema';
+import { detectFileKind, removeTempFiles } from '../../common/uploads/file-signature.util';
 import { CreateTicketDto, AddReplyDto, UpdateTicketStatusDto, GetTicketsQueryDto } from './dto/help-support.dto';
 import { CloudinaryService } from '../../infrastructure/cloudinary/cloudinary.service';
 import { generateTicketNumber } from '../../common/utils/ticket.util';
@@ -16,6 +25,9 @@ const lastReplyIsAdmin = {
   $eq: [{ $arrayElemAt: ['$replies.senderRole', -1] }, RoleType.ADMIN],
 };
 
+const fileLines = (files: SupportAttachment[] = []) =>
+  files.map((file) => `${file.name}: ${file.url}`);
+
 const isWaitingOnUser = (status: SupportStatus, replies: any[] = []) =>
   [SupportStatus.OPEN, SupportStatus.IN_REVIEW].includes(status) &&
   replies.length > 0 &&
@@ -26,21 +38,21 @@ export class HelpSupportService {
   constructor(
     @InjectModel(HelpSupport.name)
     private readonly helpSupportModel: Model<HelpSupportDocument>,
+    @InjectModel(PropertyAnalysis.name)
+    private readonly propertyModel: Model<PropertyAnalysisDocument>,
     private readonly cloudinaryService: CloudinaryService,
     private readonly notifications: NotificationService,
   ) {}
 
   // ─── Landlord/Tenant: Create ticket ────────────────────
-  async create(userId: string, dto: CreateTicketDto, file?: Express.Multer.File) {
-    let attachmentUrl = '';
-    if (file) {
-      const result = await this.cloudinaryService.upload(
-        file.path,
-        `${userId}-${Date.now()}`,
-        'help-support',
-      );
-      attachmentUrl = result.url;
-    }
+  async create(userId: string, dto: CreateTicketDto, files: Express.Multer.File[] = []) {
+    const attachments = await this.storeFiles(userId, files);
+    const project = dto.project
+      ? await this.propertyModel
+          .findOne({ _id: dto.project, user: new Types.ObjectId(String(userId)) })
+          .select('property.suite_name property.address')
+          .lean()
+      : null;
 
     let ticketNumber = generateTicketNumber();
     // retry on the rare chance of a collision (unique index on ticketNumber)
@@ -52,7 +64,10 @@ export class HelpSupportService {
       ...dto,
       user: userId,
       ticketNumber,
-      attachmentUrl,
+      project: project?._id ?? null,
+      projectName: project?.property?.suite_name || project?.property?.address || '',
+      attachments,
+      attachmentUrl: attachments[0]?.url ?? '',
     });
 
     await this.notifications.notifyAdmins({
@@ -63,6 +78,37 @@ export class HelpSupportService {
     });
 
     return { message: 'Support ticket created successfully', data: ticket };
+  }
+
+  /** JPG, PNG and PDF only, judged by the file's own first bytes. */
+  private async storeFiles(
+    userId: string,
+    files: Express.Multer.File[],
+  ): Promise<SupportAttachment[]> {
+    try {
+      const kinds = ['jpeg', 'png', 'pdf'];
+      const rejected = files.find(
+        (file) => !kinds.includes(detectFileKind(file.path, file.originalname) ?? ''),
+      );
+      if (rejected) {
+        throw new HttpException(
+          `${rejected.originalname}: attach a JPG, PNG or PDF file`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      return await Promise.all(
+        files.map(async (file, index) => {
+          const stored = await this.cloudinaryService.upload(
+            file.path,
+            `${userId}-${Date.now()}-${index}`,
+            'help-support',
+          );
+          return { url: stored.url, name: file.originalname, size: file.size };
+        }),
+      );
+    } finally {
+      removeTempFiles(files);
+    }
   }
 
   // ─── Landlord/Tenant: My tickets ────────────────────────
@@ -132,7 +178,34 @@ export class HelpSupportService {
       throw new ForbiddenException('You cannot access this ticket');
     }
 
-    return { message: 'Ticket fetched successfully', data: ticket };
+    if (role !== RoleType.ADMIN) return { message: 'Ticket fetched successfully', data: ticket };
+
+    // The admin screen shows one attachment and no project, so spell the rest out in the text.
+    const view: any = ticket.toObject();
+    view.description = [
+      view.description,
+      ...(view.projectName ? [`Project: ${view.projectName}`] : []),
+      ...fileLines(view.attachments?.slice(1)),
+    ].join('\n');
+    view.replies = view.replies.map((reply: any) => ({
+      ...reply,
+      message: [reply.message, ...fileLines(reply.attachments)].join('\n'),
+    }));
+    return { message: 'Ticket fetched successfully', data: view };
+  }
+
+  // ─── Landlord/Tenant: Mark own ticket as resolved ───────
+  async resolveOwn(ticketId: string, userId: string) {
+    const ticket = await this.helpSupportModel.findById(ticketId);
+    if (!ticket) throw new HttpException('Ticket not found', HttpStatus.NOT_FOUND);
+    if (ticket.user.toString() !== userId.toString()) {
+      throw new ForbiddenException('You cannot access this ticket');
+    }
+    if (ticket.status !== SupportStatus.CLOSED) {
+      ticket.status = SupportStatus.RESOLVED;
+      await ticket.save();
+    }
+    return { message: 'Ticket marked as resolved', data: ticket };
   }
 
   // ─── Admin only: Change status ──────────────────────────
@@ -155,7 +228,7 @@ export class HelpSupportService {
   }
 
   // ─── Shared: Add reply (owner or admin, blocked if closed) ──
-  async addReply(ticketId: string, userId: string, role: RoleType, dto: AddReplyDto) {
+  async addReply(ticketId: string, userId: string, role: RoleType, dto: AddReplyDto, files: Express.Multer.File[] = []) {
     const ticket = await this.helpSupportModel.findById(ticketId);
     if (!ticket) throw new HttpException('Ticket not found', HttpStatus.NOT_FOUND);
 
@@ -167,7 +240,13 @@ export class HelpSupportService {
       throw new HttpException('This ticket is closed', HttpStatus.FORBIDDEN);
     }
 
-    ticket.replies.push({ sender: userId as any, senderRole: role, message: dto.message } as any);
+    const attachments = await this.storeFiles(userId, files);
+    ticket.replies.push({
+      sender: userId as any,
+      senderRole: role,
+      message: dto.message,
+      attachments,
+    } as any);
     await ticket.save();
 
     if (role === RoleType.ADMIN) {
