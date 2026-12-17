@@ -349,7 +349,6 @@ export class AdminDashboardService {
         rank: index + 1,
         name: c.name ?? null,
         rationale: c.rationale ?? null,
-        fit: c.fit ?? fitByConcept.get(conceptId) ?? null,
         fitScore: toScore(c.score ?? c.fit?.overall_score ?? fitByConcept.get(conceptId)?.overall_score),
         fit: toFit(fit),
         cost: cost
@@ -359,8 +358,6 @@ export class AdminDashboardService {
               baseLowUsd: toNumber(cost.base_low_usd),
               baseHighUsd: toNumber(cost.base_high_usd),
               creditsUsd: toNumber(cost.credits_usd),
-              baseLowUsd: toNumber(cost.base_low_usd),
-              baseHighUsd: toNumber(cost.base_high_usd),
               conditionMultiplier: toNumber(cost.condition_multiplier),
               drivers: Array.isArray(cost.drivers) ? cost.drivers : [],
             }
