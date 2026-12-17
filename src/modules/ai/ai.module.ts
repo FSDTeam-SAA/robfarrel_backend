@@ -31,6 +31,6 @@ import { CreditUsage, CreditUsageSchema } from './schemas/credit-usage.schema';
   ],
   controllers: [AiController, AiCallbackController, CreditUsageController],
   providers: [AiClientService, AiService, CreditBurnService],
-  exports: [CreditBurnService],
+  exports: [AiService, CreditBurnService],
 })
 export class AiModule {}
