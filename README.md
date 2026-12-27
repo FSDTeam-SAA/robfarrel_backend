@@ -219,6 +219,7 @@ Frontend → backend → AI service → backend (store run, burn credits) → fr
 | POST | `/ai/market/analyze`, `/ai/fit-score`, `/ai/concepts/generate`, `/ai/cost/estimate`, `/ai/space-plan`, `/ai/report/narrative` | Landlord, Tenant | Sync. Body: `propertyAnalysisId` and/or `project` (AI project fields; override the mapped ones), plus `concept_id`, `market_snapshot`, `images` or `report_inputs` per module |
 | POST | `/ai/property-match` | Landlord, Tenant | Sync. Body: `requirements`, `reference_analysis_id`, `statuses`, `limit`, `explain` |
 | POST | `/ai/visualize`, `/ai/analysis/run` | Landlord, Tenant | Async (202). Returns `runId`; poll `GET /ai/runs/:id` until `status` is completed/partial/failed |
+| GET | `/ai/estimates` | Landlord, Tenant | Usual credit range (`low`, `high`, `average`, `sampleSize`, `required`) of an analysis, a rendering and an extra concept, from recent runs. A run is refused with 402 below `required` |
 | GET | `/ai/runs`, `/ai/runs/:id` | Owner (admin may read any run) | Run history, results, `totalTokens`, `creditsCharged` |
 | POST | `/ai/callback` | AI service only | HMAC-signed (`X-Signature`, `X-Signature-Timestamp`); not for the frontend |
 | GET | `/credit-usage/me` | Landlord, Tenant | Balance, totals and per-run credit burn |

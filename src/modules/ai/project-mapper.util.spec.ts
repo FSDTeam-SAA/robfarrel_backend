@@ -82,7 +82,8 @@ describe('lease, parking and plumbing facts', () => {
     ['45', 45],
     ['$45/SF', 45],
     ['Turnkey', undefined],
-    ['0', undefined],
+    ['0', 0],
+    ['', undefined],
   ])('reads the TI allowance %s', (value, expected) => {
     expect(map({ lease_terms: { tenant_improvement_level: value } }).ti_allowance_psf).toBe(expected);
   });
@@ -107,6 +108,20 @@ describe('lease, parking and plumbing facts', () => {
       has_grease_trap: false,
     });
     expect(infra({ condition: 'unknown' })).toBeUndefined();
+  });
+
+  it('passes on whether the space has a grease trap and a hood', () => {
+    const infra = (space_condition: any, plumbing: any = {}) =>
+      map({ space_condition, systems: { plumbing } }).infrastructure;
+    expect(infra({ existing_grease_trap: 'Yes', existing_kitchen_hood: 'No' })).toEqual({
+      has_grease_trap: true,
+      has_hood: false,
+    });
+    expect(infra({ existing_grease_trap: 'Unsure' })).toBeUndefined();
+    // The direct answer wins over the list of planned work.
+    expect(
+      infra({ existing_grease_trap: 'Yes' }, { work_needed: ['Grease Trap / Interceptor'] }),
+    ).toEqual({ has_grease_trap: true });
   });
 });
 
