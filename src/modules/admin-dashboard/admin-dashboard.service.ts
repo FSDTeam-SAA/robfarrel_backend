@@ -14,13 +14,12 @@ import {
   PropertyAnalysisDocument,
 } from '../property-analysis/schemas/property-analysis.schema';
 import { AiRun, AiRunDocument } from '../ai/schemas/ai-run.schema';
+import { AiRunError, failureReason, STALE_RUN_MS } from '../ai/render-report.util';
 
 const toScore = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : null;
 const toNumber = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null;
-/** A run still unfinished after this long lost its callback and no longer blocks a re-run */
-const STALE_RUN_MS = 30 * 60 * 1000;
 const FINISHED_RUN = { $in: ['completed', 'partial'] };
 
 const toStrings = (value: unknown): string[] =>
@@ -48,6 +47,7 @@ type RunDoc = {
   module: string;
   status: string;
   creditsCharged?: number | null;
+  aiErrors?: AiRunError[];
   request?: any;
   results?: any;
   promptVersion?: string | null;
@@ -61,6 +61,22 @@ const conceptsOf = (run: RunDoc): any[] => {
   const raw = run.module === 'analysis_run' ? run.results?.concepts : run.results;
   if (Array.isArray(raw)) return raw;
   return Array.isArray(raw?.concepts) ? raw.concepts : [];
+};
+
+/** What the dashboard says about a rendering request: still running, ready, or failed and why */
+const renderingState = (run: RunDoc) => {
+  const age = run.createdAt ? Date.now() - new Date(run.createdAt).getTime() : 0;
+  const lost = ['pending', 'running'].includes(run.status) && age > STALE_RUN_MS;
+  const status = lost || run.status === 'failed' ? 'failed' : run.status;
+  return {
+    runId: run._id,
+    status: status === 'partial' ? 'completed' : status === 'pending' ? 'running' : status,
+    reason:
+      status === 'failed'
+        ? failureReason(lost ? [{ code: 'timed_out' }] : run.aiErrors)
+        : null,
+    requestedAt: run.createdAt ?? null,
+  };
 };
 
 const MEMBER_ROLES = { $in: [RoleType.LANDLORD, RoleType.TENANT] };
@@ -271,11 +287,19 @@ export class AdminDashboardService {
     const runs = (await this.aiRunModel
       .find({
         propertyAnalysis: analysisId,
-        module: { $in: ['concepts', 'analysis_run', 'fit_score', 'cost', 'space_plan', 'visualize'] },
-        status: FINISHED_RUN,
+        $or: [
+          {
+            module: { $in: ['concepts', 'analysis_run', 'fit_score', 'cost', 'space_plan'] },
+            status: FINISHED_RUN,
+          },
+          // Unfinished and failed renderings too: the dashboard shows what happened to them
+          { module: 'visualize' },
+        ],
       })
       .sort({ createdAt: -1 })
-      .select('module status request results promptVersion configVersion completedAt createdAt')
+      .select(
+        'module status request results aiErrors promptVersion configVersion completedAt createdAt',
+      )
       .lean()) as unknown as RunDoc[];
 
     // Concepts: newest run that produced a ranked list
@@ -312,6 +336,7 @@ export class AdminDashboardService {
         const sources: Array<{ url: string; kind?: string }> = Array.isArray(r.request?.images)
           ? r.request.images
           : [];
+        const sourceOf = (index: number) => sources[r.results?.image_sources?.[index] ?? index] ?? sources[0];
         return {
           runId: r._id,
           conceptId: r.request?.concept_id ?? r.results?.concept_id ?? null,
@@ -319,8 +344,8 @@ export class AdminDashboardService {
           description: r.results?.architecture_description ?? null,
           images: urls.map((url, index) => ({
             url,
-            sourceUrl: sources[index]?.url ?? sources[0]?.url ?? null,
-            sourceKind: sources[index]?.kind ?? sources[0]?.kind ?? null,
+            sourceUrl: sourceOf(index)?.url ?? null,
+            sourceKind: sourceOf(index)?.kind ?? null,
           })),
           promptVersion: r.promptVersion ?? null,
           configVersion: r.configVersion ?? null,
@@ -329,7 +354,15 @@ export class AdminDashboardService {
       })
       .filter((v) => v.images.length);
 
-    const ranked = conceptRun ? conceptsOf(conceptRun) : [];
+    // Newest rendering request per concept, whatever became of it
+    const renderingByConcept = new Map<string, any>();
+    for (const run of runs) {
+      if (run.module === 'visualize') {
+        remember(renderingByConcept, renderingState(run), run.request?.concept_id);
+      }
+    }
+
+    const ranked = conceptRun ? [...conceptsOf(conceptRun)] : [];
     const conceptIds = new Set<string>(ranked.map((c) => c.concept_id).filter(Boolean));
     // A rendered concept that is not in the ranked list still gets a card
     for (const v of visualizations) {
@@ -369,6 +402,7 @@ export class AdminDashboardService {
               workflowNotes: Array.isArray(plan.workflow_notes) ? plan.workflow_notes : [],
             }
           : null,
+        rendering: renderingByConcept.get(conceptId) ?? null,
         visualizations: visualizations.filter((v) => v.conceptId === conceptId),
       };
     });

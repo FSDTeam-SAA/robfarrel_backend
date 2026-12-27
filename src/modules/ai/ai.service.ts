@@ -23,10 +23,19 @@ import {
 } from './project-mapper.util';
 import { AiRun, AiRunDocument } from './schemas/ai-run.schema';
 import { AiRunsQueryDto } from './dto/ai.dto';
+import {
+  conceptLabel,
+  failureReason,
+  renderingsMessage,
+  RenderOutcome,
+  STALE_RUN_MS,
+} from './render-report.util';
 import { NotificationService } from '../notification/notification.service';
 import { NotificationType } from '../../common/enums/notification-type.enum';
 
 const FINAL_STATUSES = ['completed', 'partial', 'failed'];
+const ACTIVE_STATUSES = ['pending', 'running'];
+const isFinished = (status: string) => status === 'completed' || status === 'partial';
 /** Users are warned when a run takes their balance below this */
 const LOW_CREDIT_THRESHOLD = 10;
 
@@ -50,12 +59,16 @@ export class AiService {
     private readonly notifications: NotificationService,
   ) {}
 
-  /** `startedByAdmin` marks a run an admin starts for `user`: no balance check and no charge. */
+  /**
+   * `startedByAdmin` marks a run an admin starts for `user`: no balance check and no charge.
+   * `renderBatch` is the analysis an automatic rendering belongs to.
+   */
   async run(
     user: Pick<UserDocument, '_id' | 'role'>,
     key: AiModuleKey,
     dto: Record<string, any>,
     startedByAdmin: Types.ObjectId | null = null,
+    renderBatch: Types.ObjectId | null = null,
   ) {
     const definition = AI_MODULES[key];
     const isAsync = definition.mode === 'async';
@@ -99,6 +112,7 @@ export class AiService {
       status: 'pending',
       propertyAnalysis: propertyAnalysisId,
       request,
+      ...(renderBatch && { renderBatch }),
       // A run that already has its charge set is skipped by the credit burn
       ...(startedByAdmin && { startedByAdmin, creditsCharged: 0 }),
     });
@@ -173,15 +187,31 @@ export class AiService {
     if (!run)
       throw new HttpException('Unknown request_id', HttpStatus.NOT_FOUND);
 
-    if (!(FINAL_STATUSES.includes(run.status) && run.creditsCharged !== null)) {
-      if (run.module === 'visualize')
-        await this.storeVisualizations(run, envelope);
-      await this.applyEnvelope(run, envelope);
+    // Claimed atomically: storing images can outlast the AI service's timeout, and its retry
+    // must not upload or notify a second time.
+    const claim = await this.aiRunModel.updateOne(
+      { _id: run._id, callbackClaimedAt: null },
+      { $set: { callbackClaimedAt: new Date() } },
+    );
+    const settled = FINAL_STATUSES.includes(run.status) && run.creditsCharged !== null;
+    if (claim.modifiedCount && !settled) {
+      try {
+        if (run.module === 'visualize') await this.storeVisualizations(run, envelope);
+        await this.applyEnvelope(run, envelope);
+      } catch (err) {
+        // Nothing is stored yet, so the AI service's next try may process it.
+        await this.aiRunModel.updateOne({ _id: run._id }, { $set: { callbackClaimedAt: null } });
+        throw err;
+      }
       await this.chargeRun(run);
       await this.settlePropertyStatus(run);
-      await this.notifyRun(run);
+      if (run.renderBatch) await this.notifyRenderBatch(run.renderBatch);
+      else await this.notifyRun(run);
       // Not awaited: the AI service is waiting for this callback's response.
       void this.renderTopConcepts(run);
+    } else if (isFinished(run.status) && run.creditsCharged === null) {
+      // The first delivery stored the result but stopped before charging; charging is idempotent.
+      await this.chargeRun(run);
     }
     return {
       message: 'Callback received',
@@ -197,6 +227,7 @@ export class AiService {
     if (user.role !== RoleType.ADMIN) filter.user = user._id;
     const run = await this.aiRunModel.findOne(filter);
     if (!run) throw new HttpException('AI run not found', HttpStatus.NOT_FOUND);
+    await this.expireIfStale(run);
     return {
       message: 'AI run fetched successfully',
       data: this.summary(run, true),
@@ -216,7 +247,7 @@ export class AiService {
       this.aiRunModel
         .find(filter)
         .select(
-          'module status jobId propertyAnalysis totalTokens creditsCharged createdAt completedAt ' +
+          'user module status jobId propertyAnalysis renderBatch totalTokens creditsCharged createdAt completedAt ' +
             'results.concepts.concept_id results.concepts.name results.concepts.score ' +
             'results.fit_score.overall_score request.concept_id',
         )
@@ -225,6 +256,7 @@ export class AiService {
         .limit(limit),
       this.aiRunModel.countDocuments(filter),
     ]);
+    await Promise.all(runs.map((run) => this.expireIfStale(run)));
     return {
       message: 'AI runs fetched successfully',
       meta: createMeta(page, limit, total),
@@ -336,10 +368,37 @@ export class AiService {
     );
   }
 
+  /**
+   * A run whose callback never came is failed once it is older than STALE_RUN_MS, so pages stop
+   * waiting for it. creditsCharged stays null: a late callback is still applied and charged.
+   */
+  private async expireIfStale(run: AiRunDocument) {
+    const createdAt = (run as any).createdAt as Date | undefined;
+    if (!ACTIVE_STATUSES.includes(run.status) || !createdAt) return;
+    if (Date.now() - new Date(createdAt).getTime() < STALE_RUN_MS) return;
+    const error = {
+      module: run.module,
+      code: 'timed_out',
+      message: `No result from the AI service within ${STALE_RUN_MS / 60000} minutes`,
+      retryable: true,
+    };
+    const completedAt = new Date();
+    const expired = await this.aiRunModel.updateOne(
+      { _id: run._id, status: { $in: ACTIVE_STATUSES } },
+      { $set: { status: 'failed', completedAt }, $push: { aiErrors: error } },
+    );
+    if (!expired.modifiedCount) return;
+    run.status = 'failed';
+    run.completedAt = completedAt;
+    run.aiErrors = [...(run.aiErrors ?? []), error];
+    await this.settlePropertyStatus(run);
+    if (run.renderBatch) await this.notifyRenderBatch(run.renderBatch);
+  }
+
   /** After an analysis, render its top concepts from the property's main photo. Never throws. */
   private async renderTopConcepts(run: AiRunDocument) {
     const limit = this.configService.get<number>('ai.autoRenderConcepts') ?? 0;
-    const finished = run.status === 'completed' || run.status === 'partial';
+    const finished = isFinished(run.status);
     const concepts: any[] = Array.isArray(run.results?.concepts) ? run.results.concepts : [];
     if (run.module !== 'analysis_run' || !finished || !limit || !concepts.length) return;
     if (!run.propertyAnalysis) return;
@@ -356,15 +415,123 @@ export class AiService {
 
       const role = run.request?.run_type === 'tenant' ? RoleType.TENANT : RoleType.LANDLORD;
       for (const concept of concepts.slice(0, limit)) {
-        await this.run({ _id: run.user as any, role }, 'visualize', {
-          propertyAnalysisId: String(run.propertyAnalysis),
-          concept_id: concept.concept_id,
-          images: [{ url: photo.url, kind: 'space_photo', image_id: String(photo._id) }],
-        });
+        try {
+          await this.run(
+            { _id: run.user as any, role },
+            'visualize',
+            {
+              propertyAnalysisId: String(run.propertyAnalysis),
+              concept_id: concept.concept_id,
+              images: [{ url: photo.url, kind: 'space_photo', image_id: String(photo._id) }],
+            },
+            // An admin's re-run is free for the owner, and so are its renderings
+            run.startedByAdmin ?? null,
+            run._id as Types.ObjectId,
+          );
+        } catch (err) {
+          this.logger.warn(
+            `Rendering of ${concept.concept_id} not started for run ${run._id}: ${errorMessage(err)}`,
+          );
+          await this.recordUnstartedRender(run, concept.concept_id, err);
+        }
       }
+      await this.aiRunModel.updateOne({ _id: run._id }, { $set: { rendersQueued: true } });
+      await this.notifyRenderBatch(run._id as Types.ObjectId);
     } catch (err) {
       this.logger.warn(`Automatic renderings stopped for run ${run._id}: ${errorMessage(err)}`);
     }
+  }
+
+  /**
+   * run() refuses some renderings before it stores anything (no credits, for example). A failed run
+   * is kept for those, so the dashboard can say why there is no picture.
+   */
+  private async recordUnstartedRender(run: AiRunDocument, conceptId: string, err: unknown) {
+    const stored = await this.aiRunModel.exists({
+      renderBatch: run._id,
+      'request.concept_id': conceptId,
+    });
+    if (stored) return;
+    const noCredits =
+      err instanceof HttpException && err.getStatus() === (HttpStatus.PAYMENT_REQUIRED as number);
+    await this.aiRunModel.create({
+      _id: new Types.ObjectId(),
+      user: run.user,
+      module: 'visualize',
+      status: 'failed',
+      propertyAnalysis: run.propertyAnalysis,
+      renderBatch: run._id as Types.ObjectId,
+      request: { concept_id: conceptId },
+      creditsCharged: 0,
+      completedAt: new Date(),
+      aiErrors: [
+        {
+          module: 'visualize',
+          code: noCredits ? 'insufficient_credits' : 'ai_request_failed',
+          message: errorMessage(err),
+        },
+      ],
+      ...(run.startedByAdmin && { startedByAdmin: run.startedByAdmin }),
+    });
+  }
+
+  /** One notification for all automatic renderings of an analysis, once the last one has ended. */
+  private async notifyRenderBatch(analysisRunId: Types.ObjectId) {
+    try {
+      const parent = await this.aiRunModel.findById(analysisRunId);
+      if (!parent?.rendersQueued || parent.rendersNotified) return;
+      const renders = await this.aiRunModel.find({ renderBatch: analysisRunId });
+      if (!renders.length || renders.some((item) => !FINAL_STATUSES.includes(item.status))) return;
+      // Claimed atomically: the last two callbacks can arrive at the same moment.
+      const claim = await this.aiRunModel.updateOne(
+        { _id: analysisRunId, rendersNotified: null },
+        { $set: { rendersNotified: true } },
+      );
+      if (!claim.modifiedCount) return;
+
+      const concepts: any[] = Array.isArray(parent.results?.concepts) ? parent.results.concepts : [];
+      const nameOf = (id?: string) =>
+        concepts.find((concept) => concept.concept_id === id)?.name ?? conceptLabel(id);
+      await this.notifyRenderings(
+        parent,
+        renders.map((item) => this.renderOutcome(item, nameOf(item.request?.concept_id))),
+      );
+    } catch (err) {
+      this.logger.error(`Rendering notification failed: ${errorMessage(err)}`);
+    }
+  }
+
+  private renderOutcome(run: AiRunDocument, conceptName: string): RenderOutcome {
+    const images = (
+      run.results?.image_urls?.length ? run.results.image_urls : (run.results?.images_base64 ?? [])
+    ).length;
+    const ok = isFinished(run.status) && images > 0;
+    return { conceptName, ok, images, reason: ok ? null : failureReason(run.aiErrors) };
+  }
+
+  private async notifyRenderings(run: AiRunDocument, outcomes: RenderOutcome[]) {
+    const { ok, title, message } = renderingsMessage(outcomes, await this.placeOf(run));
+    // The user did not start an admin's run, so a failure is not theirs to retry
+    if (!ok && run.startedByAdmin) return;
+    await this.notifications.create({
+      user: run.user,
+      refId: run._id,
+      type: ok ? NotificationType.RENDERINGS_READY : NotificationType.AI_RUN_FAILED,
+      title,
+      message,
+    });
+  }
+
+  /** " for 1015 S Congress Ave", or nothing when the run has no property. */
+  private async placeOf(run: AiRunDocument): Promise<string> {
+    const analysis: any = run.propertyAnalysis
+      ? await this.propertyAnalysisModel
+          .findById(run.propertyAnalysis)
+          .select('address property.address')
+          .lean()
+      : null;
+    const address = analysis?.property?.address || analysis?.address;
+    return address ? ` for ${address}` : '';
   }
 
   /** Move base64 renders to Cloudinary so MongoDB stores URLs, not megabytes of image data. */
@@ -412,54 +579,37 @@ export class AiService {
   private async notifyRun(run: AiRunDocument) {
     if (run.module !== 'analysis_run' && run.module !== 'visualize') return;
     try {
-      const analysis: any = run.propertyAnalysis
-        ? await this.propertyAnalysisModel
-            .findById(run.propertyAnalysis)
-            .select('address property.address')
-            .lean()
-        : null;
-      const address = analysis?.property?.address || analysis?.address;
-      const place = address ? ` for ${address}` : '';
-      const isAnalysis = run.module === 'analysis_run';
-      const ok = run.status === 'completed' || run.status === 'partial';
-
-      if (!ok) {
+      if (run.module === 'visualize') {
+        const name = conceptLabel(run.request?.concept_id);
+        await this.notifyRenderings(run, [this.renderOutcome(run, name)]);
+        return;
+      }
+      const place = await this.placeOf(run);
+      if (!isFinished(run.status)) {
         // The user did not start this run, so a failure is not theirs to retry
         if (run.startedByAdmin) return;
         await this.notifications.create({
           user: run.user,
           refId: run._id,
           type: NotificationType.AI_RUN_FAILED,
-          title: isAnalysis ? 'Property Analysis Failed' : 'AI Concept Renderings Failed',
-          message: `We could not complete your ${isAnalysis ? 'analysis' : 'renderings'}${place}. Please try again.`,
+          title: 'Property Analysis Failed',
+          message: `We could not complete your analysis${place}. No credits were charged. Please try again.`,
         });
         return;
       }
-
-      if (isAnalysis) {
-        await this.notifications.create({
-          user: run.user,
-          refId: run._id,
-          type: NotificationType.ANALYSIS_READY,
-          title: 'Property Analysis Ready',
-          message: `Your analysis${place} is complete.`,
-        });
-        void this.notifications.emailUser(
-          run.user,
-          'analysisCompleted',
-          'Your property analysis is ready',
-          [`Your analysis${place} is complete. Open your dashboard to see the results.`],
-        );
-      } else {
-        const count = (run.results?.image_urls ?? run.results?.images_base64 ?? []).length;
-        await this.notifications.create({
-          user: run.user,
-          refId: run._id,
-          type: NotificationType.RENDERINGS_READY,
-          title: 'AI Concept Renderings Generated',
-          message: `${count} visualization${count === 1 ? ' is' : 's are'} ready${place}.`,
-        });
-      }
+      await this.notifications.create({
+        user: run.user,
+        refId: run._id,
+        type: NotificationType.ANALYSIS_READY,
+        title: 'Property Analysis Ready',
+        message: `Your analysis${place} is complete.`,
+      });
+      void this.notifications.emailUser(
+        run.user,
+        'analysisCompleted',
+        'Your property analysis is ready',
+        [`Your analysis${place} is complete. Open your dashboard to see the results.`],
+      );
     } catch (err) {
       this.logger.error(`Run notification failed: ${errorMessage(err)}`);
     }
