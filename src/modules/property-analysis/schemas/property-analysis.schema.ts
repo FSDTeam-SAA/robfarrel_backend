@@ -20,6 +20,9 @@ export class SpaceCondition {
   @Prop({ default: null }) parking_availability?: string;
   @Prop({ default: null }) signage_availability?: string;
   @Prop({ default: null }) zoning_permitted_use?: string;
+  /** Yes, No or Unsure */
+  @Prop({ default: null }) existing_grease_trap?: string;
+  @Prop({ default: null }) existing_kitchen_hood?: string;
 }
 
 @Schema({ _id: false })

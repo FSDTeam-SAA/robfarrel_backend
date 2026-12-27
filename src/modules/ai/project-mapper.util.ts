@@ -117,8 +117,12 @@ function parkingSpaces(value: unknown, sqft?: number): number | undefined {
   return count ? Number(count[0]) : undefined;
 }
 
+/** "Yes" -> true, "No" -> false; "Unsure" and no answer stay unknown. */
+const yesNo = (value: unknown): boolean | undefined =>
+  ({ yes: true, no: false })[norm(String(value ?? ''))];
+
 /** What the plumbing answers say about the infrastructure; unanswered stays unknown. */
-function plumbingInfrastructure(plumbing: any) {
+function plumbingInfrastructure(plumbing: any, space: any) {
   const condition = norm(plumbing?.condition);
   const needsMore = norm(plumbing?.requires_additional_plumbing);
   const work: string[] = Array.isArray(plumbing?.work_needed) ? plumbing.work_needed : [];
@@ -130,8 +134,11 @@ function plumbingInfrastructure(plumbing: any) {
         : undefined;
   return {
     has_heavy_plumbing,
-    // Listed as work still to be done, so the space does not have one yet.
-    has_grease_trap: work.some((item) => norm(item).includes('grease_trap')) ? false : undefined,
+    // Without an answer: listed as work still to be done, so the space does not have one yet.
+    has_grease_trap:
+      yesNo(space?.existing_grease_trap) ??
+      (work.some((item) => norm(item).includes('grease_trap')) ? false : undefined),
+    has_hood: yesNo(space?.existing_kitchen_hood),
   };
 }
 
@@ -176,7 +183,7 @@ export function mapPropertyAnalysisToProject(
         : NONE.has(sprinkler)
           ? false
           : undefined,
-      ...plumbingInfrastructure(systems.plumbing),
+      ...plumbingInfrastructure(systems.plumbing, space),
     },
     parking_spaces: parkingSpaces(space.parking_availability, sqft),
     signage: signage ? !NONE.has(signage) : undefined,
