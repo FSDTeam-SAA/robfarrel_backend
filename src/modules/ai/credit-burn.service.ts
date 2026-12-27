@@ -12,6 +12,15 @@ import {
 } from './schemas/credit-usage.schema';
 import { applyBurn, creditsForTokens, isChargeable } from './credit-burn.util';
 import {
+  addEstimates,
+  CreditEstimate,
+  DEFAULT_RANGES,
+  estimateCredits,
+  EstimatedModule,
+  SAMPLE_LIMIT,
+} from './credit-estimate.util';
+import { STALE_RUN_MS } from './render-report.util';
+import {
   createFilter,
   createMeta,
   createPaginationInfo,
@@ -35,14 +44,83 @@ export class CreditBurnService {
     return this.configService.get<number>('ai.tokensPerCredit');
   }
 
-  /** 402 before any AI spend when the balance is below AI_MIN_CREDITS_TO_RUN. */
-  async assertCanRun(userId: string | Types.ObjectId) {
+  /** What an analysis, one automatic rendering and one extra concept usually cost. */
+  async getEstimates() {
+    const [analysis, rendering, fit, cost] = await Promise.all([
+      this.estimate('analysis_run'),
+      this.estimate('visualize'),
+      this.estimate('fit_score'),
+      this.estimate('cost'),
+    ]);
+    return {
+      message: 'Credit estimates fetched successfully',
+      data: {
+        analysis,
+        rendering,
+        concept: addEstimates(fit, cost),
+        autoRenderings: this.configService.get<number>('ai.autoRenderConcepts') ?? 0,
+      },
+    };
+  }
+
+  /** From the newest finished runs of the module, whoever started them. */
+  private async estimate(module: EstimatedModule): Promise<CreditEstimate> {
+    const runs = await this.aiRunModel
+      .find({
+        module,
+        status: { $in: ['completed', 'partial'] },
+        // Several photos cost more; the estimate is for the usual one-photo rendering.
+        ...(module === 'visualize' && { 'request.images': { $size: 1 } }),
+      })
+      .sort({ createdAt: -1 })
+      .limit(SAMPLE_LIMIT)
+      .select('totalTokens')
+      .lean();
+    return estimateCredits(
+      module,
+      runs.map((run) => run.totalTokens),
+      this.tokensPerCredit,
+      this.configService.get<number>('ai.minCreditsToRun'),
+    );
+  }
+
+  /** Credits that the user's unfinished analyses and renderings are going to burn. */
+  private async reservedCredits(userId: string | Types.ObjectId): Promise<number> {
+    const active = await this.aiRunModel
+      .find({
+        user: userId,
+        module: { $in: ['analysis_run', 'visualize'] },
+        status: { $in: ['pending', 'running'] },
+        creditsCharged: null,
+        createdAt: { $gte: new Date(Date.now() - STALE_RUN_MS) },
+      })
+      .select('module')
+      .lean();
+    let reserved = 0;
+    for (const module of ['analysis_run', 'visualize'] as const) {
+      const count = active.filter((run) => run.module === module).length;
+      if (count) reserved += count * (await this.estimate(module)).required;
+    }
+    return reserved;
+  }
+
+  /**
+   * 402 before any AI spend when the balance cannot cover the run: at least AI_MIN_CREDITS_TO_RUN,
+   * or what such runs cost at the low end, on top of what running jobs are going to burn.
+   */
+  async assertCanRun(userId: string | Types.ObjectId, module: string) {
     const user = await this.userModel.findById(userId).select('creditBalance');
     if (!user) throw new HttpException('User not found', HttpStatus.NOT_FOUND);
-    const required = this.configService.get<number>('ai.minCreditsToRun');
-    if ((user.creditBalance || 0) < required) {
+    const [{ required }, reserved] = await Promise.all([
+      module in DEFAULT_RANGES
+        ? this.estimate(module as EstimatedModule)
+        : { required: this.configService.get<number>('ai.minCreditsToRun') },
+      this.reservedCredits(userId),
+    ]);
+    if ((user.creditBalance || 0) < required + reserved) {
       throw new HttpException(
-        `Insufficient credits: at least ${required} credit(s) are required to run AI analysis`,
+        `Insufficient credits: this needs at least ${required} credit(s)` +
+          (reserved ? `, and ${reserved} more are set aside for runs in progress` : ''),
         HttpStatus.PAYMENT_REQUIRED,
       );
     }

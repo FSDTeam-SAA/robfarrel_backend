@@ -79,4 +79,5 @@ export class AiRun {
 
 export const AiRunSchema = SchemaFactory.createForClass(AiRun);
 AiRunSchema.index({ propertyAnalysis: 1, createdAt: -1 });
+AiRunSchema.index({ module: 1, status: 1, createdAt: -1 });
 export type AiRunDocument = HydratedDocument<AiRun>;

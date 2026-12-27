@@ -13,6 +13,12 @@ const matches = (doc: any, filter: Record<string, any>) =>
     if (expected && typeof expected === 'object' && '$in' in expected) {
       return expected.$in.includes(actual);
     }
+    if (expected && typeof expected === 'object' && '$gte' in expected) {
+      return actual >= expected.$gte;
+    }
+    if (expected && typeof expected === 'object' && '$size' in expected) {
+      return actual?.length === expected.$size;
+    }
     if (expected === null) return actual === null || actual === undefined;
     return String(actual) === String(expected);
   });
@@ -48,8 +54,20 @@ class FakeRunModel {
     return [...this.docs.values()].find((doc) => matches(doc, filter)) ?? null;
   }
 
-  async find(filter: any) {
-    return [...this.docs.values()].filter((doc) => matches(doc, filter));
+  /** Awaitable like a Mongoose query; sort and select change nothing the tests look at. */
+  find(filter: any): any {
+    let found = [...this.docs.values()].filter((doc) => matches(doc, filter));
+    const query: any = {
+      sort: () => query,
+      select: () => query,
+      lean: () => query,
+      limit: (count: number) => {
+        found = found.slice(0, count);
+        return query;
+      },
+      then: (resolve: any, reject: any) => Promise.resolve(found).then(resolve, reject),
+    };
+    return query;
   }
 
   async exists(filter: any) {
@@ -249,6 +267,45 @@ describe('AiService sync runs', () => {
     ).rejects.toMatchObject({ status: 402 });
     expect(ctx.aiClient.post).not.toHaveBeenCalled();
     expect(ctx.runs.docs.size).toBe(0);
+  });
+
+  async function addHistory(ctx: ReturnType<typeof setup>, module: string, tokens: number) {
+    for (let i = 0; i < 3; i += 1) {
+      await ctx.runs.create({
+        _id: new Types.ObjectId(),
+        user: new Types.ObjectId(),
+        module,
+        status: 'completed',
+        request: { images: [{}] },
+        totalTokens: tokens,
+        creditsCharged: 1,
+      });
+    }
+  }
+
+  it('asks for what past analyses cost, not just one credit', async () => {
+    const ctx = setup(10);
+    await addHistory(ctx, 'analysis_run', 18_000);
+    const start = () => ctx.service.run(user, 'analysis_run', { project: { sqft: 2000 } });
+    await expect(start()).rejects.toMatchObject({ status: 402 });
+    expect(ctx.aiClient.post).not.toHaveBeenCalled();
+    ctx.users.balances[String(userId)] = 18;
+    await expect(start()).resolves.toBeDefined();
+  });
+
+  it('sets credits aside for runs that are still going', async () => {
+    const ctx = setup(25);
+    await addHistory(ctx, 'analysis_run', 18_000);
+    ctx.aiClient.post.mockImplementation(async (_p: string, body: any) => ({
+      request_id: body.request_id,
+      job_id: 'job-1',
+      status: 'accepted',
+    }));
+    const start = () => ctx.service.run(user, 'analysis_run', { project: { sqft: 2000 } });
+    await start();
+    await expect(start()).rejects.toMatchObject({ status: 402 });
+    ctx.users.balances[String(userId)] = 36;
+    await expect(start()).resolves.toBeDefined();
   });
 
   it('does not charge a failed run', async () => {

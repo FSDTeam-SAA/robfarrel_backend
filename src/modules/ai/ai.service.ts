@@ -84,7 +84,7 @@ export class AiService {
         HttpStatus.SERVICE_UNAVAILABLE,
       );
     }
-    if (!startedByAdmin) await this.creditBurn.assertCanRun(user._id);
+    if (!startedByAdmin) await this.creditBurn.assertCanRun(user._id, key);
 
     const runId = new Types.ObjectId();
     const request: Record<string, any> = { request_id: runId.toString() };

@@ -40,7 +40,16 @@ import type { UserDocument } from '../auth/schemas/user.schema';
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(RoleType.LANDLORD, RoleType.TENANT)
 export class AiController {
-  constructor(private readonly aiService: AiService) {}
+  constructor(
+    private readonly aiService: AiService,
+    private readonly creditBurn: CreditBurnService,
+  ) {}
+
+  /** Shown before a run is started; credits are still charged from the tokens it really used. */
+  @Get('estimates')
+  estimates() {
+    return this.creditBurn.getEstimates();
+  }
 
   @Post('market/analyze')
   @HttpCode(HttpStatus.OK)
