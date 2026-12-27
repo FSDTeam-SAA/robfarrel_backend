@@ -14,7 +14,7 @@ import {
   PropertyAnalysisDocument,
 } from '../property-analysis/schemas/property-analysis.schema';
 import { AiRun, AiRunDocument } from '../ai/schemas/ai-run.schema';
-import { AiRunError, failureReason, STALE_RUN_MS } from '../ai/render-report.util';
+import { AiRunError, failureDetail, failureReason, STALE_RUN_MS } from '../ai/render-report.util';
 
 const toScore = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : null;
@@ -64,7 +64,7 @@ const conceptsOf = (run: RunDoc): any[] => {
 };
 
 /** What the dashboard says about a rendering request: still running, ready, or failed and why */
-const renderingState = (run: RunDoc) => {
+const renderingState = (run: RunDoc, forAdmin: boolean) => {
   const age = run.createdAt ? Date.now() - new Date(run.createdAt).getTime() : 0;
   const lost = ['pending', 'running'].includes(run.status) && age > STALE_RUN_MS;
   const status = lost || run.status === 'failed' ? 'failed' : run.status;
@@ -75,6 +75,7 @@ const renderingState = (run: RunDoc) => {
       status === 'failed'
         ? failureReason(lost ? [{ code: 'timed_out' }] : run.aiErrors)
         : null,
+    ...(forAdmin && { detail: status === 'failed' && !lost ? failureDetail(run.aiErrors) : null }),
     requestedAt: run.createdAt ?? null,
   };
 };
@@ -276,7 +277,8 @@ export class AdminDashboardService {
   }
 
   // ─── API 4: AI renderings of one property analysis ──────
-  async getAnalysisRenderings(id: string) {
+  /** `forAdmin` adds the provider's own error text, which owners must not see. */
+  async getAnalysisRenderings(id: string, forAdmin = false) {
     if (!Types.ObjectId.isValid(id)) {
       throw new HttpException('Invalid property analysis id', HttpStatus.BAD_REQUEST);
     }
@@ -362,7 +364,7 @@ export class AdminDashboardService {
     const renderingByConcept = new Map<string, any>();
     for (const run of runs) {
       if (run.module === 'visualize') {
-        remember(renderingByConcept, renderingState(run), run.request?.concept_id);
+        remember(renderingByConcept, renderingState(run, forAdmin), run.request?.concept_id);
       }
     }
 

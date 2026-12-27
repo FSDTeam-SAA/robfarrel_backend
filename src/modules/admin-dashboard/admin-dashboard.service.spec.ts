@@ -122,6 +122,32 @@ describe('AdminDashboardService project results', () => {
     expect(bank.rendering).toBeNull();
   });
 
+  it('shows the provider error to admins only', async () => {
+    const message = 'The Google image quota is used up or 0. Check the plan and billing.';
+    const service = build([
+      {
+        _id: 'r',
+        module: 'visualize',
+        status: 'failed',
+        createdAt: new Date(),
+        request: { concept_id: 'cafe' },
+        aiErrors: [{ code: 'image_quota_exhausted', message }],
+      },
+      {
+        _id: 'b',
+        module: 'analysis_run',
+        status: 'completed',
+        results: { concepts: [{ concept_id: 'cafe' }] },
+      },
+    ]);
+    const rendering = async (forAdmin?: boolean) =>
+      ((await service.getAnalysisRenderings(ID, forAdmin)).data.concepts as any[])[0].rendering;
+    expect((await rendering(true)).detail).toBe(message);
+    const owner = await rendering();
+    expect(owner.reason).toContain('limit has been reached');
+    expect(JSON.stringify(owner)).not.toMatch(/quota|billing/i);
+  });
+
   it('reads the cost of every recommended concept', async () => {
     const { data } = await build([
       {

@@ -23,6 +23,9 @@ const REASONS: Record<string, string> = {
   job_failed: 'The rendering took too long and was stopped.',
   timed_out: 'The AI service did not send a result in time.',
   insufficient_credits: 'There were not enough credits to start it.',
+  image_quota_exhausted: 'The image generation limit has been reached. Please try again later.',
+  image_rate_limited: 'The image generation limit has been reached. Please try again later.',
+  image_key_rejected: 'The image service is not set up correctly. Our team needs to fix it.',
 };
 const DEFAULT_REASON = 'The image service is not available right now.';
 
@@ -30,6 +33,11 @@ const DEFAULT_REASON = 'The image service is not available right now.';
 export function failureReason(errors?: AiRunError[] | null): string {
   const code = errors?.find((error) => error?.code)?.code;
   return (code && REASONS[code]) || DEFAULT_REASON;
+}
+
+/** The provider's own words, for admins only: billing and key problems are theirs to fix. */
+export function failureDetail(errors?: AiRunError[] | null): string | null {
+  return errors?.find((error) => error?.code)?.message ?? null;
 }
 
 /** "fast_casual_restaurant" -> "Fast Casual Restaurant" */
