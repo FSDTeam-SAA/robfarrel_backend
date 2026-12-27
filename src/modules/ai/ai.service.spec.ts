@@ -13,6 +13,9 @@ const matches = (doc: any, filter: Record<string, any>) =>
     if (expected && typeof expected === 'object' && '$in' in expected) {
       return expected.$in.includes(actual);
     }
+    if (expected && typeof expected === 'object' && '$gt' in expected) {
+      return actual > expected.$gt;
+    }
     if (expected && typeof expected === 'object' && '$gte' in expected) {
       return actual >= expected.$gte;
     }
@@ -291,6 +294,15 @@ describe('AiService sync runs', () => {
     expect(ctx.aiClient.post).not.toHaveBeenCalled();
     ctx.users.balances[String(userId)] = 18;
     await expect(start()).resolves.toBeDefined();
+  });
+
+  it('leaves demo runs without tokens out of the estimate', async () => {
+    const ctx = setup(10);
+    await addHistory(ctx, 'analysis_run', 0);
+    await addHistory(ctx, 'analysis_run', 18_000);
+    await expect(
+      ctx.service.run(user, 'analysis_run', { project: { sqft: 2000 } }),
+    ).rejects.toMatchObject({ status: 402 });
   });
 
   it('sets credits aside for runs that are still going', async () => {

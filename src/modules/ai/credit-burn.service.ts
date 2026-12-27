@@ -63,12 +63,16 @@ export class CreditBurnService {
     };
   }
 
-  /** From the newest finished runs of the module, whoever started them. */
+  /**
+   * From the newest completed runs of the module, whoever started them. Runs without tokens
+   * (demo data) and partial runs say nothing about what a full run costs.
+   */
   private async estimate(module: EstimatedModule): Promise<CreditEstimate> {
     const runs = await this.aiRunModel
       .find({
         module,
-        status: { $in: ['completed', 'partial'] },
+        status: 'completed',
+        totalTokens: { $gt: 0 },
         // Several photos cost more; the estimate is for the usual one-photo rendering.
         ...(module === 'visualize' && { 'request.images': { $size: 1 } }),
       })

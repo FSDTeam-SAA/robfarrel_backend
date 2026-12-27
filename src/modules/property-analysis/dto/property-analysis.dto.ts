@@ -3,6 +3,7 @@ import {
   IsNumber,
   IsOptional,
   IsArray,
+  IsIn,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -17,12 +18,16 @@ export class PropertyInfoDto {
   @IsOptional() @IsString() previous_use?: string;
 }
 
+const YES_NO_UNSURE = ['Yes', 'No', 'Unsure'];
+
 export class SpaceConditionDto {
   @IsOptional() @IsString() current_condition?: string;
   @IsOptional() @IsNumber() ceiling_height_ft?: number;
   @IsOptional() @IsString() parking_availability?: string;
   @IsOptional() @IsString() signage_availability?: string;
   @IsOptional() @IsString() zoning_permitted_use?: string;
+  @IsOptional() @IsIn(YES_NO_UNSURE) existing_grease_trap?: string;
+  @IsOptional() @IsIn(YES_NO_UNSURE) existing_kitchen_hood?: string;
 }
 
 export class PlumbingSystemDto {
