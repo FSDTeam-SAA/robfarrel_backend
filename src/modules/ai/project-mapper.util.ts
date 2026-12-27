@@ -3,6 +3,8 @@
  * Fields the analysis does not capture are omitted; the frontend can supply them in `project`.
  */
 
+import { tenantPreferences } from './tenant-preferences.util';
+
 const US_STATES: Record<string, string> = {
   alabama: 'AL',
   alaska: 'AK',
@@ -96,13 +98,12 @@ function annualRentPsf(lease: any, sqft?: number): number | undefined {
   return undefined;
 }
 
-/** "$45/SF" -> 45. Text such as "Turnkey" or "Negotiable" has no usable amount. */
+/** "$45/SF" -> 45, "0" -> 0. Text such as "Turnkey" or "Negotiable" has no usable amount. */
 function tiAllowancePsf(value: unknown): number | undefined {
   const match = String(value ?? '')
     .replace(/,/g, '')
     .match(/\d+(?:\.\d+)?/);
-  const amount = match ? Number(match[0]) : 0;
-  return amount > 0 ? amount : undefined;
+  return match ? Number(match[0]) : undefined;
 }
 
 /** "24 Dedicated + Street" -> 24, "5 per 1,000 SF" -> 5 for every 1,000 SF, "none" -> 0. */
@@ -189,6 +190,7 @@ export function mapPropertyAnalysisToProject(
           },
         ]
       : undefined,
+    ...tenantPreferences(analysis),
   };
   return stripUndefined(project);
 }

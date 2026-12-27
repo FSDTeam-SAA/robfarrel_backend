@@ -122,6 +122,24 @@ describe('AdminDashboardService project results', () => {
     expect(bank.rendering).toBeNull();
   });
 
+  it('reads the cost of every recommended concept', async () => {
+    const { data } = await build([
+      {
+        _id: 'b',
+        module: 'analysis_run',
+        results: {
+          concepts: [
+            { concept_id: 'cafe', cost: { concept_id: 'cafe', low_usd: 1 } },
+            { concept_id: 'gym', cost: { concept_id: 'gym', low_usd: 5 } },
+          ],
+          cost: { concept_id: 'cafe', low_usd: 1, drivers: ['Written'] },
+        },
+      },
+    ]).getAnalysisRenderings(ID);
+    expect(data.concepts.map((c: any) => c.cost.lowUsd)).toEqual([1, 5]);
+    expect((data.concepts[0] as any).cost.drivers).toEqual(['Written']);
+  });
+
   it('marks runs with no result after the stale window as failed, leaving credits open', async () => {
     const service = build([]);
     const aiRunModel = (service as any).aiRunModel;

@@ -324,6 +324,10 @@ export class AdminDashboardService {
         if (run.results?.fit_score) remember(fitByConcept, run.results.fit_score, concept);
         if (run.results?.cost) remember(costByConcept, run.results.cost, concept);
         if (run.results?.space_plan) remember(planByConcept, run.results.space_plan, concept);
+        // The other recommended concepts carry their own estimate
+        for (const item of conceptsOf(run)) {
+          if (item.cost) remember(costByConcept, item.cost, item.concept_id);
+        }
       }
     }
 

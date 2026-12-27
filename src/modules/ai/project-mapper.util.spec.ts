@@ -82,7 +82,8 @@ describe('lease, parking and plumbing facts', () => {
     ['45', 45],
     ['$45/SF', 45],
     ['Turnkey', undefined],
-    ['0', undefined],
+    ['0', 0],
+    ['', undefined],
   ])('reads the TI allowance %s', (value, expected) => {
     expect(map({ lease_terms: { tenant_improvement_level: value } }).ti_allowance_psf).toBe(expected);
   });
