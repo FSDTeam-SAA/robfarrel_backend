@@ -48,6 +48,19 @@ export class AiRun {
   /** Set once when an analysis has queued its automatic concept renderings */
   @Prop({ type: Boolean, default: null }) autoRendered?: boolean | null;
 
+  /** Analysis whose top concepts this automatic rendering belongs to; its group shares one notification */
+  @Prop({ type: Types.ObjectId, default: null, index: true })
+  renderBatch?: Types.ObjectId | null;
+
+  /** On the analysis: every automatic rendering has been requested */
+  @Prop({ type: Boolean, default: null }) rendersQueued?: boolean | null;
+
+  /** On the analysis: set once when the notification about its renderings goes out */
+  @Prop({ type: Boolean, default: null }) rendersNotified?: boolean | null;
+
+  /** Set by the first delivery of the callback, so a retry cannot store or notify twice */
+  @Prop({ type: Date, default: null }) callbackClaimedAt?: Date | null;
+
   /** AI module errors ({ module, code, message, retryable }); `errors` is reserved by Mongoose */
   @Prop({ type: [MongooseSchema.Types.Mixed], default: [] }) aiErrors: any[];
 
@@ -66,4 +79,5 @@ export class AiRun {
 
 export const AiRunSchema = SchemaFactory.createForClass(AiRun);
 AiRunSchema.index({ propertyAnalysis: 1, createdAt: -1 });
+AiRunSchema.index({ module: 1, status: 1, createdAt: -1 });
 export type AiRunDocument = HydratedDocument<AiRun>;

@@ -86,6 +86,86 @@ describe('AdminDashboardService project results', () => {
     expect(data.concepts[0].fit).toMatchObject({ subscores: [{ key: 'competition', score: 58, weight: 0.2 }], risks: ['High rent'] });
   });
 
+  it('says what became of each rendering and which photo a picture came from', async () => {
+    const visualize = (id: string, concept: string, extra: any) => ({
+      _id: id,
+      module: 'visualize',
+      createdAt: new Date(),
+      request: { concept_id: concept, images: [{ url: 'one.jpg' }, { url: 'two.jpg' }] },
+      ...extra,
+    });
+    const { data } = await build([
+      visualize('r3', 'cafe', {
+        status: 'failed',
+        aiErrors: [{ code: 'llm_provider_error', message: 'HTTP 401' }],
+      }),
+      visualize('r2', 'gym', {
+        status: 'completed',
+        results: { image_urls: ['render.png'], image_sources: [1] },
+      }),
+      visualize('r1', 'salon', { status: 'running', createdAt: new Date(Date.now() - 3600_000) }),
+      {
+        _id: 'b',
+        module: 'analysis_run',
+        status: 'completed',
+        results: {
+          concepts: ['cafe', 'gym', 'salon', 'bank'].map((concept_id) => ({ concept_id })),
+        },
+      },
+    ]).getAnalysisRenderings(ID);
+    const [cafe, gym, salon, bank] = data.concepts as any[];
+    expect(cafe.rendering).toMatchObject({ status: 'failed', runId: 'r3' });
+    expect(cafe.rendering.reason).not.toContain('401');
+    expect(gym.rendering).toMatchObject({ status: 'completed', reason: null });
+    expect(gym.visualizations[0].images[0].sourceUrl).toBe('two.jpg');
+    expect(salon.rendering.status).toBe('failed');
+    expect(bank.rendering).toBeNull();
+  });
+
+  it('shows the provider error to admins only', async () => {
+    const message = 'The Google image quota is used up or 0. Check the plan and billing.';
+    const service = build([
+      {
+        _id: 'r',
+        module: 'visualize',
+        status: 'failed',
+        createdAt: new Date(),
+        request: { concept_id: 'cafe' },
+        aiErrors: [{ code: 'image_quota_exhausted', message }],
+      },
+      {
+        _id: 'b',
+        module: 'analysis_run',
+        status: 'completed',
+        results: { concepts: [{ concept_id: 'cafe' }] },
+      },
+    ]);
+    const rendering = async (forAdmin?: boolean) =>
+      ((await service.getAnalysisRenderings(ID, forAdmin)).data.concepts as any[])[0].rendering;
+    expect((await rendering(true)).detail).toBe(message);
+    const owner = await rendering();
+    expect(owner.reason).toContain('limit has been reached');
+    expect(JSON.stringify(owner)).not.toMatch(/quota|billing/i);
+  });
+
+  it('reads the cost of every recommended concept', async () => {
+    const { data } = await build([
+      {
+        _id: 'b',
+        module: 'analysis_run',
+        results: {
+          concepts: [
+            { concept_id: 'cafe', cost: { concept_id: 'cafe', low_usd: 1 } },
+            { concept_id: 'gym', cost: { concept_id: 'gym', low_usd: 5 } },
+          ],
+          cost: { concept_id: 'cafe', low_usd: 1, drivers: ['Written'] },
+        },
+      },
+    ]).getAnalysisRenderings(ID);
+    expect(data.concepts.map((c: any) => c.cost.lowUsd)).toEqual([1, 5]);
+    expect((data.concepts[0] as any).cost.drivers).toEqual(['Written']);
+  });
+
   it('marks runs with no result after the stale window as failed, leaving credits open', async () => {
     const service = build([]);
     const aiRunModel = (service as any).aiRunModel;

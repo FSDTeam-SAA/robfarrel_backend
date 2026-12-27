@@ -34,7 +34,7 @@ export class AdminDashboardController {
 
   @Get('property-analyses/:id/renderings')
   getAnalysisRenderings(@Param('id') id: string) {
-    return this.service.getAnalysisRenderings(id);
+    return this.service.getAnalysisRenderings(id, true);
   }
 
   @Get('property-analyses/:id/market')
