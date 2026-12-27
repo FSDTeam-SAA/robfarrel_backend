@@ -9,9 +9,18 @@ import { RoleType } from '../../common/enums/role.enum';
 
 const matches = (doc: any, filter: Record<string, any>) =>
   Object.entries(filter).every(([key, expected]) => {
-    const actual = doc[key];
+    const actual = key.split('.').reduce((value, part) => value?.[part], doc);
     if (expected && typeof expected === 'object' && '$in' in expected) {
       return expected.$in.includes(actual);
+    }
+    if (expected && typeof expected === 'object' && '$gt' in expected) {
+      return actual > expected.$gt;
+    }
+    if (expected && typeof expected === 'object' && '$gte' in expected) {
+      return actual >= expected.$gte;
+    }
+    if (expected && typeof expected === 'object' && '$size' in expected) {
+      return actual?.length === expected.$size;
     }
     if (expected === null) return actual === null || actual === undefined;
     return String(actual) === String(expected);
@@ -48,6 +57,22 @@ class FakeRunModel {
     return [...this.docs.values()].find((doc) => matches(doc, filter)) ?? null;
   }
 
+  /** Awaitable like a Mongoose query; sort and select change nothing the tests look at. */
+  find(filter: any): any {
+    let found = [...this.docs.values()].filter((doc) => matches(doc, filter));
+    const query: any = {
+      sort: () => query,
+      select: () => query,
+      lean: () => query,
+      limit: (count: number) => {
+        found = found.slice(0, count);
+        return query;
+      },
+      then: (resolve: any, reject: any) => Promise.resolve(found).then(resolve, reject),
+    };
+    return query;
+  }
+
   async exists(filter: any) {
     return this.findOne(filter);
   }
@@ -55,7 +80,12 @@ class FakeRunModel {
   /** Match and write in one step, like MongoDB's atomic update. */
   async updateOne(filter: any, update: any) {
     const doc = [...this.docs.values()].find((item) => matches(item, filter));
-    if (doc) Object.assign(doc, update.$set);
+    if (doc) {
+      Object.assign(doc, update.$set);
+      for (const [key, value] of Object.entries(update.$push ?? {})) {
+        doc[key] = [...(doc[key] ?? []), value];
+      }
+    }
     return { modifiedCount: doc ? 1 : 0 };
   }
 
@@ -242,6 +272,54 @@ describe('AiService sync runs', () => {
     expect(ctx.runs.docs.size).toBe(0);
   });
 
+  async function addHistory(ctx: ReturnType<typeof setup>, module: string, tokens: number) {
+    for (let i = 0; i < 3; i += 1) {
+      await ctx.runs.create({
+        _id: new Types.ObjectId(),
+        user: new Types.ObjectId(),
+        module,
+        status: 'completed',
+        request: { images: [{}] },
+        totalTokens: tokens,
+        creditsCharged: 1,
+      });
+    }
+  }
+
+  it('asks for what past analyses cost, not just one credit', async () => {
+    const ctx = setup(10);
+    await addHistory(ctx, 'analysis_run', 18_000);
+    const start = () => ctx.service.run(user, 'analysis_run', { project: { sqft: 2000 } });
+    await expect(start()).rejects.toMatchObject({ status: 402 });
+    expect(ctx.aiClient.post).not.toHaveBeenCalled();
+    ctx.users.balances[String(userId)] = 18;
+    await expect(start()).resolves.toBeDefined();
+  });
+
+  it('leaves demo runs without tokens out of the estimate', async () => {
+    const ctx = setup(10);
+    await addHistory(ctx, 'analysis_run', 0);
+    await addHistory(ctx, 'analysis_run', 18_000);
+    await expect(
+      ctx.service.run(user, 'analysis_run', { project: { sqft: 2000 } }),
+    ).rejects.toMatchObject({ status: 402 });
+  });
+
+  it('sets credits aside for runs that are still going', async () => {
+    const ctx = setup(25);
+    await addHistory(ctx, 'analysis_run', 18_000);
+    ctx.aiClient.post.mockImplementation(async (_p: string, body: any) => ({
+      request_id: body.request_id,
+      job_id: 'job-1',
+      status: 'accepted',
+    }));
+    const start = () => ctx.service.run(user, 'analysis_run', { project: { sqft: 2000 } });
+    await start();
+    await expect(start()).rejects.toMatchObject({ status: 402 });
+    ctx.users.balances[String(userId)] = 36;
+    await expect(start()).resolves.toBeDefined();
+  });
+
   it('does not charge a failed run', async () => {
     const ctx = setup(10);
     ctx.aiClient.post.mockImplementation(async (_p: string, body: any) =>
@@ -423,6 +501,124 @@ describe('AiService async runs and callbacks', () => {
     expect((renders[0] as any[])[1].images).toEqual([
       { url: photo.url, kind: 'space_photo', image_id: 'p1' },
     ]);
+  });
+
+  const PHOTO = { _id: 'p1', kind: 'main_photo', url: 'https://res.cloudinary.com/x/a.jpg' };
+  const renderRuns = (ctx: ReturnType<typeof setup>) =>
+    [...ctx.runs.docs.values()].filter((run) => run.module === 'visualize');
+  const renderNotices = (ctx: ReturnType<typeof setup>) =>
+    ctx.notifications.create.mock.calls
+      .map(([notice]) => notice)
+      .filter((notice) => /Rendering/.test(notice.title));
+
+  async function deliver(ctx: ReturnType<typeof setup>, run: any, overrides: any = {}) {
+    const { raw, ts, sig } = signed(
+      envelope(String(run._id), { results: { images_base64: ['AAAA'] }, ...overrides }),
+    );
+    await ctx.service.handleCallback(raw, ts, sig);
+  }
+
+  it('sends one notification for all renderings, naming the failed concept and the reason', async () => {
+    const ctx = setup(50, {}, [PHOTO]);
+    await finishAnalysis(ctx);
+    const [a, b, c] = renderRuns(ctx);
+    await deliver(ctx, a);
+    await deliver(ctx, b);
+    expect(renderNotices(ctx)).toHaveLength(0);
+    await deliver(ctx, c, {
+      status: 'failed',
+      results: null,
+      errors: [{ code: 'llm_provider_error', message: 'Vertex image returned HTTP 401.' }],
+    });
+    const notices = renderNotices(ctx);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({
+      type: 'RENDERINGS_READY',
+      title: 'Some AI Concept Renderings Failed',
+    });
+    expect(notices[0].message).toContain('ready');
+    expect(notices[0].message).toContain('a and b');
+    expect(notices[0].message).toContain('rendering of c');
+    expect(notices[0].message).toContain('No credits were charged');
+    expect(notices[0].message).not.toContain('401');
+  });
+
+  it('sends one failure notification when no rendering works', async () => {
+    const ctx = setup(50, {}, [PHOTO]);
+    await finishAnalysis(ctx);
+    await Promise.all(
+      renderRuns(ctx).map((run) =>
+        deliver(ctx, run, { status: 'failed', results: null, errors: [{ code: 'unsafe_url' }] }),
+      ),
+    );
+    const notices = renderNotices(ctx);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ type: 'AI_RUN_FAILED' });
+    expect(notices[0].message).toContain('a, b and c');
+    expect(notices[0].message).toContain('photo could not be opened');
+  });
+
+  it('explains renderings that could not start because the credits ran out', async () => {
+    const ctx = setup(3, {}, [PHOTO]); // the analysis itself burns all 3
+    const requests = await finishAnalysis(ctx);
+    expect(requests).toHaveLength(0);
+    expect(renderRuns(ctx)).toHaveLength(3);
+    expect(renderRuns(ctx)[0]).toMatchObject({ status: 'failed', creditsCharged: 0 });
+    expect(renderNotices(ctx)).toHaveLength(1);
+    expect(renderNotices(ctx)[0].message).toContain('not enough credits');
+  });
+
+  it("does not charge the owner for renderings of an admin's re-run", async () => {
+    const ctx = setup(50, {}, [PHOTO]);
+    ctx.aiClient.post.mockImplementation(async (_p: string, body: any) => ({
+      request_id: body.request_id,
+      job_id: 'job-1',
+      status: 'accepted',
+    }));
+    const adminId = new Types.ObjectId();
+    const { data } = await ctx.service.run(
+      user,
+      'analysis_run',
+      { propertyAnalysisId: String(analysisId) },
+      adminId,
+    );
+    const { raw, ts, sig } = signed(
+      envelope(String(data.runId), { results: { concepts: [{ concept_id: 'a', name: 'A' }] } }),
+    );
+    await ctx.service.handleCallback(raw, ts, sig);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const [render] = renderRuns(ctx);
+    expect(render.startedByAdmin).toEqual(adminId);
+    await deliver(ctx, render);
+    expect(ctx.users.balances[String(userId)]).toBe(50);
+  });
+
+  it('fails a run whose callback never came when its owner looks at it', async () => {
+    const ctx = setup(10);
+    const { accepted } = await startVisualization(ctx);
+    const run = await ctx.runs.findById(accepted.data.runId);
+    const read = () => ctx.service.getRun(user, String(run._id));
+    expect((await read()).data.status).toBe('running');
+    run.createdAt = new Date(Date.now() - 31 * 60 * 1000);
+    expect((await read()).data.status).toBe('failed');
+    expect(run.aiErrors[0].code).toBe('timed_out');
+    expect(run.creditsCharged).toBeNull();
+  });
+
+  it('lets the AI service deliver again when storing the result failed', async () => {
+    const ctx = setup(10);
+    const { requestId } = await startVisualization(ctx);
+    const run = await ctx.runs.findById(requestId);
+    const save = run.save;
+    run.save = async () => {
+      throw new Error('database down');
+    };
+    await expect(deliver(ctx, run)).rejects.toThrow('database down');
+    run.save = save;
+    run.status = 'running';
+    await deliver(ctx, run);
+    expect(run.status).toBe('completed');
+    expect(run.creditsCharged).toBe(3);
   });
 
   const statuses = (ctx: ReturnType<typeof setup>) =>
