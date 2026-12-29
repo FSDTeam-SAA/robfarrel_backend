@@ -216,6 +216,31 @@ function signed(body: any) {
 // ─── Tests ────────────────────────────────────────────────────────────
 
 describe('AiService sync runs', () => {
+  it('scores a single concept with the market of the last analysis, if the address is the same', async () => {
+    const ctx = setup(10);
+    ctx.aiClient.post.mockImplementation(async (_path: string, body: any) =>
+      envelope(body.request_id),
+    );
+    const market = { competitor_concept_id: 'coffee_shop' };
+    const last = await ctx.runs.create({
+      _id: new Types.ObjectId(),
+      propertyAnalysis: analysisId,
+      module: 'analysis_run',
+      status: 'completed',
+      request: { project: { address: '1015 S Congress Ave, Travis County, Texas' } },
+      results: { market },
+    });
+    const dto = { propertyAnalysisId: String(analysisId), concept_id: 'pizza_restaurant' };
+    const sent = () => ctx.aiClient.post.mock.calls.at(-1)?.[1];
+
+    await ctx.service.run(user, 'fit_score', dto);
+    expect(sent().market_snapshot).toEqual(market);
+
+    last.request.project.address = 'Somewhere else';
+    await ctx.service.run(user, 'fit_score', dto);
+    expect(sent()).not.toHaveProperty('market_snapshot');
+  });
+
   it('forwards the mapped project, stores the result and burns credits from total_tokens', async () => {
     const ctx = setup(10);
     ctx.aiClient.post.mockImplementation(async (_path: string, body: any) =>

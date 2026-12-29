@@ -102,6 +102,10 @@ export class AiService {
     for (const field of definition.fields) {
       if (dto[field] !== undefined) request[field] = dto[field];
     }
+    if (key === 'fit_score' && propertyAnalysisId && !request.market_snapshot) {
+      const market = await this.latestMarket(propertyAnalysisId, request.project);
+      if (market) request.market_snapshot = market;
+    }
     if (dto.config_overrides) request.config_overrides = dto.config_overrides;
     if (isAsync) request.callback_url = this.callbackUrl();
 
@@ -296,6 +300,25 @@ export class AiService {
       project: mergeProject(base, project),
       propertyAnalysisId: analysisId,
     };
+  }
+
+  /** Market facts of the property's last analysis, unless its address has changed since. */
+  private async latestMarket(propertyAnalysis: Types.ObjectId, project: Record<string, any>) {
+    const [last] = await this.aiRunModel
+      .find({
+        propertyAnalysis,
+        module: 'analysis_run',
+        status: { $in: ['completed', 'partial'] },
+      })
+      .sort({ createdAt: -1 })
+      .limit(1)
+      .select('results.market request.project')
+      .lean();
+    const before = last?.request?.project;
+    const samePlace = ['address', 'lat', 'lng'].every(
+      (field) => (before?.[field] ?? null) === (project[field] ?? null),
+    );
+    return samePlace ? (last?.results?.market ?? null) : null;
   }
 
   private async applyEnvelope(run: AiRunDocument, envelope: AiEnvelope) {

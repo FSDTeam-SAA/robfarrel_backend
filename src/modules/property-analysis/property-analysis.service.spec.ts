@@ -87,4 +87,21 @@ describe('PropertyAnalysisService access', () => {
     await expect(service.sharedReport('abc')).rejects.toMatchObject({ status: 404 });
     expect(model.findOne).not.toHaveBeenCalled();
   });
+
+  it('keeps private notes and the reply to them out of a shared report', async () => {
+    const model: any = {
+      findOne: () => query({
+          _id: id,
+          lease_terms: { landlord_notes: 'secret', excluded_categories: ['secret'], lease_type: 'NNN' },
+        }),
+    };
+    const runs: any = {
+      findOne: () => query({ results: { report: { fit: 'ok' }, owner_notes_reply: 'secret' } }),
+    };
+    const admin: any = { getAnalysisRenderings: async () => ({ data: null }) };
+    const service = new PropertyAnalysisService(model, runs, admin, {} as any);
+    const shared = await service.sharedReport('a'.repeat(64));
+    expect(JSON.stringify(shared)).not.toContain('secret');
+    expect(shared.data.run?.results).toEqual({ report: { fit: 'ok' } });
+  });
 });

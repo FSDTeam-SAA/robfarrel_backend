@@ -298,7 +298,10 @@ export class PropertyAnalysisService {
       this.adminDashboard.getAnalysisRenderings(id),
     ]);
     const lease = { ...(analysis.lease_terms ?? {}) };
-    delete lease.landlord_notes;
+    for (const field of ['landlord_notes', 'preferred_categories', 'excluded_categories']) {
+      delete lease[field];
+    }
+    const { owner_notes_reply: _private, ...results } = run?.results ?? {};
     return {
       message: 'Shared report fetched successfully',
       data: {
@@ -320,7 +323,7 @@ export class PropertyAnalysisService {
           companyLogo: analysis.user?.companyLogo || null,
         },
         run: run
-          ? { results: run.results, completedAt: run.completedAt ?? (run as any).createdAt }
+          ? { results, completedAt: run.completedAt ?? (run as any).createdAt }
           : null,
         renderings: renderings.data,
         expiresAt: analysis.shareExpiresAt,
