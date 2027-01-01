@@ -30,6 +30,7 @@ import {
   RenderOutcome,
   STALE_RUN_MS,
 } from './render-report.util';
+import { withRenderSources } from './render-source.util';
 import { NotificationService } from '../notification/notification.service';
 import { NotificationType } from '../../common/enums/notification-type.enum';
 
@@ -126,7 +127,7 @@ export class AiService {
 
     let envelope: AiEnvelope;
     try {
-      envelope = await this.aiClient.post(definition.path, request);
+      envelope = await this.aiClient.post(definition.path, withRenderSources(request));
     } catch (err) {
       run.status = 'failed';
       run.aiErrors = [
